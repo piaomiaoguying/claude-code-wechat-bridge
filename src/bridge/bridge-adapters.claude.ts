@@ -1801,6 +1801,16 @@ export class ClaudeCompanionAdapter extends AbstractPtyAdapter {
       compactedAtMs - this.lastCompactCompletionAtMs > CLAUDE_COMPACT_DEDUP_MS;
     this.lastCompactCompletionAtMs = compactedAtMs;
 
+    // Automatic compaction can happen in the middle of a WeChat turn. Claude
+    // keeps working after it and later emits Stop with the final answer;
+    // treating the compact itself as the end of the turn clears the state and
+    // makes that Stop a no-op, so the answer never reaches WeChat. Only a
+    // manual `/compact` request ends the turn here.
+    const keepActiveWechatTurn =
+      !this.isCompactCommandActive() &&
+      this.hasAcceptedInput &&
+      this.state.activeTurnOrigin === "wechat";
+
     if (shouldEmitNotice) {
       const previousResumeConversationId = this.resumeConversationId;
       const nextResumeConversationId =
@@ -1812,9 +1822,18 @@ export class ClaudeCompanionAdapter extends AbstractPtyAdapter {
           ? ` Old ID: ${previousResumeConversationId} → New ID: ${nextResumeConversationId}.`
           : "";
       this.emitClaudeNotice(
-        `Conversation was compacted.${detail} Bridge is ready for new WeChat messages.`,
+        keepActiveWechatTurn
+          ? `Conversation was compacted.${detail} The current WeChat request is still running; its reply will follow when Claude finishes.`
+          : `Conversation was compacted.${detail} Bridge is ready for new WeChat messages.`,
         "info",
       );
+    }
+
+    if (keepActiveWechatTurn) {
+      // The prompt that triggered this turn already reached Claude; a pending
+      // Enter retry would only duplicate it in the compacted session.
+      this.clearRemoteSubmitRetry();
+      return;
     }
 
     const shouldEmitTaskComplete =

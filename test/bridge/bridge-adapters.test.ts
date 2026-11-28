@@ -1539,6 +1539,40 @@ describe("Claude CLI compatibility", () => {
     );
   });
 
+  test("keeps a WeChat turn active when Claude auto-compacts mid-turn", () => {
+    const adapter = createBridgeAdapter({
+      kind: "claude",
+      command: "claude",
+      cwd: process.cwd(),
+      renderMode: "companion",
+      initialSharedSessionId: "session-123",
+      initialResumeConversationId: "resume-123",
+      initialTranscriptPath: "/tmp/resume-123.jsonl",
+    }) as any;
+    const events: Array<{ type: string; text?: string }> = [];
+    adapter.setEventSink((event: { type: string; text?: string }) => events.push(event));
+    adapter.renderLocalOutput = () => undefined;
+    adapter.hasAcceptedInput = true;
+    adapter.currentPreview = "Check the CI result";
+    adapter.state.status = "busy";
+    adapter.state.activeTurnOrigin = "wechat";
+
+    adapter.handleClaudeSessionStart({
+      session_id: "session-123",
+      source: "compact",
+      transcript_path: "/tmp/resume-123.jsonl",
+    });
+
+    expect(adapter.getState().status).toBe("busy");
+    expect(events.some((event) => event.type === "task_complete")).toBe(false);
+    expect(events.find((event) => event.type === "notice")?.text).toContain("still running");
+
+    adapter.handleClaudeStop({ last_assistant_message: "CI is green" });
+
+    expect(adapter.getState().status).toBe("idle");
+    expect(events.find((event) => event.type === "final_reply")?.text).toBe("CI is green");
+  });
+
   test("detects Claude compact completion directly from PTY output", () => {
     const adapter = createBridgeAdapter({
       kind: "claude",
