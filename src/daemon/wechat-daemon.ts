@@ -1,0 +1,1272 @@
+#!/usr/bin/env bun
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (c) 2026 UNLINEARITY <unlinearity@gmail.com>
+// Source: https://github.com/UNLINEARITY/CLI-WeChat-Bridge
+// This file is part of CLI-WeChat-Bridge. Modifications and derivative works
+// must be released under AGPL-3.0-or-later with full source code; see
+// LICENSE.txt. Network services built on it must offer source to users.
+import { fileSlotSessionStore, type SlotSessionStore } from "./slot-session-store.ts";
+import { TypingTracker } from "./typing-tracker.ts";
+import { BRIDGE_LOG_FILE } from "../wechat/channel-config.ts";
+import path from "node:path";
+import { t } from "../i18n/index.ts";
+import { delay } from "../bridge/bridge-adapters.shared.ts";
+import {
+  reapOrphanedOpencodeProcesses,
+  reapPeerBridgeProcesses,
+} from "../bridge/bridge-process-reaper.ts";
+import type { BridgeAdapter } from "../bridge/bridge-types.ts";
+import { buildChannelInboundPrompt } from "../bridge/outbound-attachments.ts";
+import { formatDuration, MESSAGE_START_GRACE_MS, truncatePreview } from "../bridge/bridge-utils.ts";
+import {
+  CHANNEL_SEND_KINDS,
+  formatUserFacingInboundError,
+  isChannelSendKind,
+  type ChannelSendKind,
+} from "../channels/wechat/wechat-forwarding.ts";
+import { formatBindingsReminder, listBindings, loadEmojiBindings } from "./emoji-bindings.ts";
+import {
+  classifyWechatTransportError,
+  DEFAULT_LONG_POLL_TIMEOUT_MS,
+  describeWechatTransportError,
+  type WeChatTransport,
+} from "../wechat/wechat-transport.ts";
+import type { BridgeInboundMessage } from "../core/channel-types.ts";
+import { PendingMessageStore } from "../core/pending-message-store.ts";
+import { OutboundDispatcher } from "../core/outbound-dispatcher.ts";
+import { createRuntimeHost } from "../runtime/create-runtime-host.ts";
+import { InboundConversationContext } from "../core/conversation-routing.ts";
+import { resolveDaemonOutboundTarget } from "../core/outbound-target.ts";
+import { isDirectModuleRun } from "../core/direct-run.ts";
+import type { TelegramTransport } from "../channels/telegram/telegram-transport.ts";
+import type { WecomTransport } from "../channels/wecom/wecom-transport.ts";
+import type { LocalChannelFiles } from "../channels/local/local-driver.ts";
+import {
+  createChannelRuntime,
+  prepareChannel,
+  setupChannel,
+  type ChannelRuntime,
+  type ChannelSetup,
+} from "../channels/channel-registry.ts";
+import type { ChannelDriver } from "../core/channel-driver.ts";
+import type {
+  BridgeChannelId,
+  ChannelConversationRef,
+  ChannelInboundMessage,
+} from "../core/channel-types.ts";
+import { readLocalCompanionEndpoint } from "../companion/local-companion-link.ts";
+import {
+  clearDaemonEndpoint,
+  isDaemonEndpointAlive,
+  isPidAlive,
+  readDaemonEndpoint,
+  readDaemonRestartLock,
+  sendDaemonRequest,
+  type DaemonAdapterKind,
+  type DaemonRequest,
+  type DaemonSendTextResult,
+  type DaemonSlotSummary,
+  type DaemonStatus,
+} from "./daemon-link.ts";
+import {
+  log,
+  logError,
+  appendDaemonLog,
+  isDaemonAdapterKind,
+} from "./daemon-shared.ts";
+import {
+  type DaemonCliOptions,
+  parseDaemonCliArgs,
+} from "./daemon-commands.ts";
+import {
+  type VisibleClientLaunch,
+  type VisibleClientWindowCloseResult,
+  openVisibleClient,
+  closeVisibleClientWindow,
+  isVisibleClientAlive,
+} from "./visible-client-launcher.ts";
+import { cleanupDaemonBeforeStart, cleanupSingleBridgeBeforeDaemon } from "./daemon-cleanup.ts";
+import { isSameWorkspace, slotName, type DaemonSlot, type EnsureSlotResult } from "./daemon-slot.ts";
+import { readRestartPlan } from "./restart-plan.ts";
+import type { BridgeModeKind } from "./bridge-mode.ts";
+import { handleSlotEvent, type SlotEventHost } from "./slot-event-forwarder.ts";
+import { ADAPTER_LABELS, DaemonControlCommands, formatWindowIndex } from "./control-commands.ts";
+import { SlotManager } from "./slot-manager.ts";
+import { InboundRouter } from "./inbound-router.ts";
+import { DaemonIpcServer } from "./daemon-ipc-server.ts";
+export {
+  parseDaemonCliArgs,
+  parseDaemonSwitchCommand,
+  type DaemonSwitchDirective,
+  parseDaemonSwitchDirective,
+  defaultDaemonSessionStartMode,
+  resolveDaemonSessionStartMode,
+  newSessionCommand,
+  filterBoundCommands,
+  formatDaemonSwitchResultDetail,
+  formatDaemonStatus,
+} from "./daemon-commands.ts";
+export {
+  buildVisibleClientLaunchArgs,
+  buildWindowsVisibleClientLaunchCommand,
+  type VisibleClientLaunch,
+  openVisibleClient,
+  shouldRestartDeadCodexVisibleRuntime,
+  waitForVisibleClientConnection,
+  waitForCodexVisibleThread,
+} from "./visible-client-launcher.ts";
+export {
+  type DaemonCleanupResult,
+  cleanupDaemonBeforeStart,
+  type SingleBridgeCleanupResult,
+  cleanupSingleBridgeBeforeDaemon,
+} from "./daemon-cleanup.ts";
+
+/** How long an ephemeral daemon waits for its launcher's first slot. */
+const EPHEMERAL_STARTUP_IDLE_MS = 60_000;
+/** How often window-bound slots are checked for a closed window. */
+const WINDOW_CHECK_INTERVAL_MS = 3_000;
+
+export type BridgeDaemonDeps = {
+  localeSettingsFile?: string;
+  /** Where `/context on` is persisted; tests point it at a temp file. */
+  contextSettingsFile?: string;
+  createRuntime?: typeof createRuntimeHost;
+  openVisibleClient?: typeof openVisibleClient;
+  closeVisibleClientWindow?: typeof closeVisibleClientWindow;
+  isVisibleClientAlive?: typeof isVisibleClientAlive;
+  daemonLog?: (message: string) => void;
+  pendingMessages?: PendingMessageStore;
+  visibleClientConnectTimeoutMs?: number;
+  fatalNoticeGraceMs?: number;
+  /** Where slots save their sessions; tests keep them in memory. */
+  slotSessions?: SlotSessionStore;
+  /** Ends the process once an ephemeral daemon has shut down. */
+  exitProcess?: (code: number) => void;
+  /** Restart plan written by `scripts/restart-with-restore.mjs`; tests point it at a temp file. */
+  restartPlanFile?: string;
+};
+
+const POLL_RETRY_BASE_MS = 1_000;
+const POLL_RETRY_MAX_MS = 30_000;
+
+function computePollRetryDelayMs(consecutiveFailures: number): number {
+  const normalizedFailures = Math.max(1, consecutiveFailures);
+  const exponent = Math.min(normalizedFailures - 1, 5);
+  return Math.min(POLL_RETRY_MAX_MS, POLL_RETRY_BASE_MS * 2 ** exponent);
+}
+
+function toBridgeInboundMessage(
+  message: ChannelInboundMessage,
+): BridgeInboundMessage {
+  return {
+    senderId: message.senderId,
+    sender: message.senderId,
+    sessionId: message.conversation.conversationId,
+    text: message.text,
+    attachments: message.attachments.map((attachment) => ({
+      kind: attachment.kind === "image" ? "image" : "file",
+      path: attachment.path,
+      fileName: attachment.fileName || path.basename(attachment.path),
+      sizeBytes: attachment.sizeBytes ?? 0,
+    })),
+    contextToken: message.conversation.opaqueRef,
+    createdAt: message.createdAt,
+    createdAtMs: Date.parse(message.createdAt),
+  };
+}
+
+export class BridgeDaemon {
+  private readonly cwd: string;
+  private readonly profile?: string;
+  private readonly authorizedUserId: string;
+  private readonly channel: ChannelRuntime;
+  private readonly channelDriver: ChannelDriver;
+  private readonly channelId: BridgeChannelId;
+  private readonly inboundConversationContext =
+    new InboundConversationContext();
+  private readonly fallbackConversation: ChannelConversationRef;
+  private readonly startedAt = new Date().toISOString();
+  private readonly bridgeStartedAtMs = Date.now();
+  private backlogNoticeSent = false;
+  private readonly outbound: OutboundDispatcher;
+  private readonly slotEventHost: SlotEventHost;
+  private readonly typing: TypingTracker;
+  private readonly controls: DaemonControlCommands;
+  private readonly slotManager: SlotManager;
+  private readonly inbound: InboundRouter;
+  private readonly deps: BridgeDaemonDeps;
+  private shutdownPromise: Promise<void> | null = null;
+  /** Started by a launcher; exits after the last window closes. */
+  private ephemeral = false;
+  private readonly ipcServer = new DaemonIpcServer();
+
+  constructor(params: {
+    cwd: string;
+    profile?: string;
+    deps?: BridgeDaemonDeps;
+  } & (
+    | { setup: ChannelSetup }
+    | {
+        authorizedUserId: string;
+        transport: WeChatTransport | null;
+        channelId?: BridgeChannelId;
+        accountId?: string;
+        wecomTransport?: WecomTransport | null;
+        telegramTransport?: TelegramTransport | null;
+        localFiles?: LocalChannelFiles | null;
+      }
+  )) {
+    const setup: ChannelSetup = "setup" in params
+      ? params.setup
+      : {
+          channelId: params.channelId ?? "wechat",
+          operatorId: params.authorizedUserId,
+          accountId: params.accountId,
+          transports: {
+            wechat: params.transport,
+            wecom: params.wecomTransport ?? null,
+            telegram: params.telegramTransport ?? null,
+            localFiles: params.localFiles ?? null,
+          },
+        };
+    this.cwd = params.cwd;
+    this.profile = params.profile;
+    this.authorizedUserId = setup.operatorId;
+    this.channelId = setup.channelId;
+    this.deps = params.deps ?? {};
+    this.channel = createChannelRuntime(setup, {
+      buildAttachmentInboundPrompt: buildChannelInboundPrompt,
+      log: (message) => this.daemonLog(message),
+      logError,
+    });
+    this.channelDriver = this.channel.driver;
+    this.typing = new TypingTracker(this.channelDriver, (message) => this.daemonLog(message));
+    this.fallbackConversation = this.channelDriver.defaultConversation()
+      ?? this.channelDriver.directConversation(this.authorizedUserId);
+    this.outbound = new OutboundDispatcher({
+      driver: this.channelDriver,
+      pending: this.deps.pendingMessages ??
+        new PendingMessageStore(this.channel.pendingMessagesFile(this.cwd)),
+      resolveSendTarget: (senderId, override) => {
+        const activeSlot = this.slotManager.getActiveSlot();
+        return resolveDaemonOutboundTarget({
+          senderId,
+          operatorId: this.authorizedUserId,
+          override,
+          multiConversation: this.channelDriver.capabilities.multiConversation,
+          inboundConversation: this.channelDriver.capabilities.multiConversation
+            ? this.inboundConversationContext.get()
+            : null,
+          activeSlotTarget: activeSlot ? this.resolveSlotOutputTarget(activeSlot) : null,
+          fallbackConversation: this.fallbackConversation,
+          directConversation: (id) => this.channelDriver.directConversation(id),
+        });
+      },
+      resolveQueuedTarget: (senderId, override) => {
+        if (!this.channelDriver.capabilities.multiConversation || senderId !== this.authorizedUserId) {
+          return override;
+        }
+        const activeSlot = this.slotManager.getActiveSlot();
+        return override ??
+          this.inboundConversationContext.get() ??
+          (activeSlot ? this.resolveSlotOutputTarget(activeSlot) : this.fallbackConversation);
+      },
+      describeError: describeWechatTransportError,
+      log: (entry) => this.daemonLog(entry),
+      logError,
+    });
+    this.slotEventHost = {
+      channel: this.channel,
+      driver: this.channelDriver,
+      typing: this.typing,
+      operatorId: this.authorizedUserId,
+      fallbackConversation: this.fallbackConversation,
+      outbound: this.outbound,
+      queueMessage: (senderId, text, context, targetOverride) =>
+        this.queueMessage(senderId, text, context, targetOverride),
+      resolveSlotOutputTarget: (slot) => this.resolveSlotOutputTarget(slot),
+      maybeDrainDeferredInputs: (slot) => this.inbound.maybeDrainDeferredInputs(slot),
+      disposeDeadSlot: (slot) => this.slotManager.disposeDeadSlot(slot),
+      releaseSlot: (slot) => this.slotManager.releaseSlot(slot),
+      syncSession: (slot) => this.slotManager.syncSession(slot),
+      resolveSessionTitle: async (slot) => {
+        await this.slotManager.refreshSessionTitles();
+        return this.slotManager.sessionTitleOf(slot);
+      },
+      slotLocation: (slot) => this.slotManager.windowLocation(slot),
+      contextUsageOnReply: () => this.controls.contextUsageOnReply,
+      resolveContextUsage: async (slot) => {
+        try {
+          return await slot.runtime.getContextUsage?.() ?? null;
+        } catch {
+          return null;
+        }
+      },
+      followPushedSlot: (slot) => this.slotManager.followPushedSlot(slot),
+      prefix: (slot, text) => this.slotManager.prefix(slot, text),
+      isShuttingDown: () => this.shutdownPromise !== null,
+      fatalNoticeGraceMs: this.deps.fatalNoticeGraceMs,
+      daemonLog: (message) => this.daemonLog(message),
+    };
+    this.slotManager = new SlotManager({
+      cwd: this.cwd,
+      profile: this.profile,
+      channelId: this.channelId,
+      operatorId: this.authorizedUserId,
+      visibleClientConnectTimeoutMs: this.deps.visibleClientConnectTimeoutMs,
+      createRuntime: (options) => this.createRuntime(options),
+      isVisibleClientAlive: (cwd, adapter, instance) => this.isVisibleClientAlive(cwd, adapter, instance),
+      openVisibleClient: (options) => this.openVisibleClient(options),
+      closeVisibleClientWindow: (title, tty) => this.closeVisibleClientWindow(title, tty),
+      queueMessage: (senderId, text, context, targetOverride) =>
+        this.queueMessage(senderId, text, context, targetOverride),
+      resolveSlotOutputTarget: (slot) => this.resolveSlotOutputTarget(slot),
+      onSlotEvent: (slot, event) => handleSlotEvent(this.slotEventHost, slot, event),
+      isEphemeral: () => this.ephemeral,
+      isRestoring: () => readRestartPlan(this.deps.restartPlanFile) !== null,
+      sessions: this.deps.slotSessions ?? fileSlotSessionStore,
+      onSlotRemoved: () => this.exitIfIdle(),
+      onModeUpgraded: (mode, slot) => this.announceModeUpgrade(mode, slot),
+      onSelectionChanged: (slot, previous, reason) => this.announceSelection(slot, previous, reason),
+      daemonLog: (message) => this.daemonLog(message),
+    });
+    this.controls = new DaemonControlCommands({
+      driver: this.channelDriver,
+      typing: this.typing,
+      localeSettingsFile: this.deps.localeSettingsFile,
+      contextSettingsFile: this.deps.contextSettingsFile,
+      slotManager: this.slotManager,
+      queueMessage: (senderId, text, context, targetOverride) =>
+        this.queueMessage(senderId, text, context, targetOverride),
+      getStatus: () => this.getStatus(),
+      ensureSlot: (adapter, options) => this.slotManager.ensureSlot(adapter, options),
+      dispatchInboundText: (message, slot) => this.inbound.dispatchInboundText(message, slot),
+      daemonLog: (message) => this.daemonLog(message),
+    });
+    this.inbound = new InboundRouter({
+      cwd: this.cwd,
+      channelId: this.channelId,
+      operatorId: this.authorizedUserId,
+      driver: this.channelDriver,
+      typing: this.typing,
+      fallbackConversation: this.fallbackConversation,
+      inboundConversationContext: this.inboundConversationContext,
+      slotManager: this.slotManager,
+      controls: this.controls,
+      queueMessage: (senderId, text, context, targetOverride) =>
+        this.queueMessage(senderId, text, context, targetOverride),
+      shutdown: () => this.shutdown(),
+      daemonLog: (message) => this.daemonLog(message),
+    });
+  }
+
+  /** Slots of the current workspace keyed by adapter, exposed for tests. */
+  get slots(): Map<DaemonAdapterKind, DaemonSlot> {
+    const cwd = this.slotManager.activeCwd;
+    return new Map(this.slotManager.slotsIn(cwd).map((slot) => [slot.adapter, slot]));
+  }
+
+  /** Run as a launcher's single-bridge daemon. */
+  setEphemeral(ephemeral: boolean): void {
+    this.ephemeral = ephemeral;
+  }
+
+  /**
+   * `wechat-daemon` started in `cwd` while this daemon runs: stay alive after
+   * the last window closes and make `cwd` the home workspace.
+   */
+  promote(cwd: string): { pid: number; wasEphemeral: boolean } {
+    const wasEphemeral = this.ephemeral;
+    this.ephemeral = false;
+    this.slotManager.setHome(cwd);
+    this.daemonLog(`promoted: cwd=${cwd} was_ephemeral=${wasEphemeral}`);
+    return { pid: process.pid, wasEphemeral };
+  }
+
+  /** Periodically release window-bound slots whose window closed. */
+  startWindowWatch(intervalMs = WINDOW_CHECK_INTERVAL_MS): void {
+    setInterval(() => {
+      if (!this.shutdownPromise) {
+        this.slotManager.releaseClosedWindows();
+      }
+    }, intervalMs).unref?.();
+  }
+
+  /** An ephemeral daemon nobody joined within `ms` exits. */
+  startIdleWatch(ms = EPHEMERAL_STARTUP_IDLE_MS): void {
+    setTimeout(() => this.exitIfIdle(), ms).unref?.();
+  }
+
+  /** An ephemeral daemon stops once no slot is left. */
+  private exitIfIdle(): void {
+    if (!this.ephemeral || this.shutdownPromise || this.slotManager.allSlots().length > 0) {
+      return;
+    }
+    this.daemonLog("ephemeral_idle_exit: no slot left");
+    void this.shutdown().finally(() => (this.deps.exitProcess ?? process.exit)(0));
+  }
+
+  /** Tell the operator what the new mode opened up; each upgrade reads differently. */
+  private announceModeUpgrade(mode: BridgeModeKind, slot: DaemonSlot): void {
+    // A restart restore reconnects windows the operator already knows about.
+    // The welcome already listed the emoji routes, so repeating either here
+    // would just be noise.
+    if (readRestartPlan()) {
+      return;
+    }
+    const slots = this.slotManager;
+    const text = mode === "multi_type"
+      ? t("daemon.upgrade.multiType", {
+        adapter: slot.adapter,
+        switches: slots.slotsIn(slot.cwd).map((other) => `/${other.adapter}`).join(" "),
+      })
+      : mode === "multi_instance"
+        ? t("daemon.upgrade.multiInstance", {
+          adapter: ADAPTER_LABELS[slot.adapter],
+          prefix: slot.adapter,
+        })
+        : t("daemon.upgrade.multiWorkspace", { source: slots.slotDisplayName(slot) });
+    void this.queueMessage(this.authorizedUserId, text);
+  }
+
+  /**
+   * Tell the operator where their next message lands. Every selection change
+   * is announced — an explicit `/cd`, a launcher claiming a window, or a
+   * window pushing a reply — so a move is never silent. The move is named
+   * per window, so two sessions in one directory are told apart.
+   */
+  private announceSelection(slot: DaemonSlot, _previous: DaemonSlot, reason: string): void {
+    if (reason === "explicit_switch") {
+      return; // `/cd` already answered with its own confirmation.
+    }
+    // While a restart restore is reconnecting windows, each one briefly
+    // becomes current. The operator asked for the restore and the welcome
+    // already says the bridge is back, so none of these moves is news.
+    if (readRestartPlan()) {
+      return;
+    }
+    // Name the window with its session title, so the announcement and the
+    // window list identify the same conversation.
+    const source = this.slotManager.slotDisplayName(slot);
+    void this.queueMessage(
+      this.authorizedUserId,
+      t("daemon.selection.changed", { source }),
+      "notice",
+    );
+    this.daemonLog(`selection_announced: source=${source} reason=${reason}`);
+  }
+
+  /** Emoji routes, appended to startup and upgrade messages; empty when unset. */
+  private bindingsReminder(): string {
+    const reminder = formatBindingsReminder(listBindings());
+    return reminder ? `\n\n${reminder}` : "";
+  }
+
+  set takenOverAdapter(adapter: DaemonAdapterKind | undefined) {
+    this.slotManager.takenOverAdapter = adapter;
+  }
+
+  private daemonLog(message: string): void {
+    (this.deps.daemonLog ?? appendDaemonLog)(message);
+  }
+
+  private createRuntime(options: Parameters<typeof createRuntimeHost>[0]): BridgeAdapter {
+    return (this.deps.createRuntime ?? createRuntimeHost)(options);
+  }
+
+  private isVisibleClientAlive(cwd: string, adapter: DaemonAdapterKind, instance = 1): boolean {
+    return (this.deps.isVisibleClientAlive ?? isVisibleClientAlive)(cwd, adapter, instance);
+  }
+
+  private openVisibleClient(options: Parameters<typeof openVisibleClient>[0]): VisibleClientLaunch {
+    return (this.deps.openVisibleClient ?? openVisibleClient)(options);
+  }
+
+  private closeVisibleClientWindow(
+    title: string,
+    tty?: string,
+  ): VisibleClientWindowCloseResult {
+    return (this.deps.closeVisibleClientWindow ?? closeVisibleClientWindow)(title, tty);
+  }
+
+  async startIpcServer(): Promise<void> {
+    await this.ipcServer.start({
+      cwd: this.cwd,
+      channelId: this.channelId,
+      startedAt: this.startedAt,
+      handle: (request) => this.handleDaemonRequest(request),
+    });
+  }
+
+  getStatus(): DaemonStatus {
+    const slots = this.slotManager;
+    const workspaces = slots.workspaces();
+    return {
+      cwd: slots.activeCwd,
+      channelId: this.channelId,
+      activeAdapter: slots.activeAdapter ?? undefined,
+      ...(slots.activeAdapter && slots.activeInstance > 1 ? { activeInstance: slots.activeInstance } : {}),
+      mode: slots.mode.kind,
+      startedAt: this.startedAt,
+      ...(workspaces.length > 1 ? { workspaces } : {}),
+      slots: workspaces.flatMap((cwd) => slots.slotsIn(cwd)).map((slot): DaemonSlotSummary => {
+        const endpoint = readLocalCompanionEndpoint(slot.cwd, {
+          adapter: slot.adapter,
+          instance: slot.instance,
+        });
+        const activeTask = slot.turns.activeTask;
+        const runtimeState = slot.runtime.getState();
+        const sharedSessionId = runtimeState.sharedSessionId ?? slot.savedSession?.sharedSessionId;
+        const resumeConversationId =
+          runtimeState.resumeConversationId ?? slot.savedSession?.resumeConversationId;
+        const transcriptPath = runtimeState.transcriptPath ?? slot.savedSession?.transcriptPath;
+        return {
+          adapter: slot.adapter,
+          instance: slot.instance,
+          status: runtimeState.status,
+          hasActiveTask: Boolean(activeTask),
+          ...(sharedSessionId ? { sharedSessionId } : {}),
+          ...(resumeConversationId ? { resumeConversationId } : {}),
+          ...(transcriptPath ? { transcriptPath } : {}),
+          ...(activeTask
+            ? { activeTaskStartedAt: new Date(activeTask.startedAt).toISOString() }
+            : {}),
+          ...(slot.lastOutputAt
+            ? { lastOutputAt: new Date(slot.lastOutputAt).toISOString() }
+            : {}),
+          cwd: slot.cwd,
+          companionPid: endpoint?.companionPid,
+          pendingApproval: slot.pendingConfirmations.length > 0,
+          pendingUserInput: Boolean(slot.pendingUserInput),
+        };
+      }),
+    };
+  }
+
+  async runInitialAdapter(options: DaemonCliOptions): Promise<void> {
+    if (!options.initialAdapter) {
+      return;
+    }
+    const plan = readRestartPlan();
+    if (plan && isSameWorkspace(plan.activeCwd, this.cwd)) {
+      // The operator was chatting in this window. Restore it last so the
+      // other windows reconnect first and the selection ends here.
+      this.daemonLog(`initial_slot_deferred: cwd=${this.cwd} reason=restart_plan`);
+      return;
+    }
+
+    await this.slotManager.ensureSlot(options.initialAdapter, {
+      profile: options.profile,
+      openVisible: options.openVisible,
+    });
+  }
+
+  /**
+   * Adopt the windows recorded in an approved restart plan before the poll
+   * loop starts. A surviving companion can only reconnect to a slot, so this
+   * must happen even when the external restore helper is delayed or gone.
+   */
+  private async adoptPlannedSlots(): Promise<boolean> {
+    const plan = readRestartPlan(this.deps.restartPlanFile);
+    if (!plan) {
+      return false;
+    }
+    const keyOf = (slot: { cwd: string; adapter: DaemonAdapterKind; instance?: number }) =>
+      `${path.resolve(slot.cwd)}\u0000${slot.adapter}\u0000${slot.instance ?? 1}`;
+    const activeKey = `${path.resolve(plan.activeCwd)}\u0000${plan.activeAdapter ?? "claude"}\u0000${plan.activeInstance ?? 1}`;
+
+    // Adopt per workspace+adapter group, all or nothing: instance numbers must
+    // line up with the surviving companions' endpoint files. A group with a
+    // dead companion is left to the restore helper, which opens fresh windows.
+    const groups = new Map<string, typeof plan.slots>();
+    for (const slot of plan.slots) {
+      const groupKey = `${path.resolve(slot.cwd)}\u0000${slot.adapter}`;
+      const group = groups.get(groupKey) ?? [];
+      group.push(slot);
+      groups.set(groupKey, group);
+    }
+    const orderedGroups = [...groups.values()].sort((left, right) => {
+      const leftActive = left.some((slot) => keyOf(slot) === activeKey) ? 1 : 0;
+      const rightActive = right.some((slot) => keyOf(slot) === activeKey) ? 1 : 0;
+      return leftActive - rightActive;
+    });
+
+    for (const group of orderedGroups) {
+      group.sort((left, right) => (left.instance ?? 1) - (right.instance ?? 1));
+      const first = group[0];
+      if (!first) {
+        continue;
+      }
+      const allAlive = group.every((slot) =>
+        typeof slot.companionPid === "number" && isPidAlive(slot.companionPid));
+      if (!allAlive) {
+        this.daemonLog(
+          `restart_plan_skip: adapter=${first.adapter} cwd=${first.cwd}`
+            + ` reason=no_surviving_companion`,
+        );
+        continue;
+      }
+      for (let index = 0; index < group.length; index += 1) {
+        const slot = group[index];
+        if (!slot) {
+          continue;
+        }
+        const result = await this.slotManager.ensureSlot(slot.adapter, {
+          cwd: slot.cwd,
+          ...(index > 0 ? { newInstance: true } : {}),
+          openVisible: false,
+          boundToWindow: true,
+          sessionStartMode: "restore",
+          awaitCompanion: true,
+          reuseExistingVisible: true,
+          activate: keyOf(slot) === activeKey,
+          selectionReason: "restart_plan",
+        });
+        this.daemonLog(
+          `restart_plan_adopt: adapter=${slot.adapter} instance=${result.instance} cwd=${slot.cwd}`
+            + ` created=${result.created} visible=${result.visibleConnected} activated=${result.activated}`
+            + (result.refused ? ` refused=${result.refused}` : ""),
+        );
+      }
+    }
+    return true;
+  }
+
+  /** Restore the approved plan's slots, or open the home window when none exists. */
+  async restoreAfterRestart(options: DaemonCliOptions): Promise<void> {
+    if (await this.adoptPlannedSlots()) {
+      return;
+    }
+    await this.runInitialAdapter(options);
+  }
+
+  async runPollLoop(onReady?: () => Promise<void>): Promise<void> {
+    let consecutivePollFailures = 0;
+    if (this.channelDriver.start) {
+      await this.channelDriver.start({
+        onInboundMessage: async (channelMessage) => {
+          if (this.shutdownPromise) {
+            return;
+          }
+          await this.inboundConversationContext.run(
+            channelMessage.conversation,
+            async () => {
+              if (this.outbound.hasPending()) {
+                await this.outbound.flushPending();
+              }
+              await this.inbound.handleInboundMessage(
+                toBridgeInboundMessage(channelMessage),
+              );
+            },
+          );
+        },
+        onUnauthorizedSender: async (senderId, chatType) => {
+          this.daemonLog(
+            `wecom_unauthorized: sender=${senderId} chat_type=${chatType}`,
+          );
+          if (chatType === "direct") {
+            const result = await this.channelDriver.sendText({
+              target: this.channelDriver.directConversation(senderId),
+              text: t("channel.unauthorized"),
+              context: "notice",
+              log: (entry) => this.daemonLog(entry),
+            });
+            if (result.status !== "sent") {
+              logError(`Failed to reply unauthorized notice to ${senderId}`);
+            }
+          }
+        },
+        onChannelFatal: async (error: Error) => {
+          this.daemonLog(`wecom_fatal_error: ${error.message}`);
+          await this.shutdown();
+        },
+        onChannelConnected: async () => {
+          if (this.outbound.hasPending()) {
+            await this.outbound.flushPending();
+          }
+        },
+      });
+      await this.channelDriver.waitUntilReady?.();
+    }
+
+    log(`${this.channelDriver.displayName} daemon is ready.`);
+    log(`Working directory: ${this.cwd}`);
+    log(`Switch from ${this.channelDriver.displayName} with /claude.`);
+    this.daemonLog(`started: channel=${this.channelId} cwd=${this.cwd}`);
+
+    // A resident service with no window yet explains how to open one. The
+    // emoji reminder is the operator's only in-chat record of which emoji
+    // maps to which command.
+    const welcomeTail = this.bindingsReminder();
+    const welcomeText = this.ephemeral || this.slotManager.mode.kind !== "none"
+      ? t("daemon.welcome.single", {
+        channel: this.channelDriver.displayName,
+        cwd: this.slotManager.activeCwd,
+      }) + welcomeTail
+      : t("daemon.welcome.service", {
+        channel: this.channelDriver.displayName,
+        cwd: this.cwd,
+      }) + welcomeTail;
+    await this.queueMessage(this.authorizedUserId, welcomeText);
+
+    // Windows start only after the ready line is out: the operator reads
+    // "the bridge is ready" first, then each restored window's notice.
+    await onReady?.();
+
+    if (this.channelDriver.capabilities.pushInbound) {
+      while (!this.shutdownPromise) {
+        await delay(1_000);
+      }
+      await this.shutdownPromise;
+      return;
+    }
+
+    const pollTransport = this.channel.pollTransport;
+    if (!pollTransport) {
+      throw new Error(`The ${this.channelId} poll loop requires a long-poll transport.`);
+    }
+    while (!this.shutdownPromise) {
+      let pollResult: Awaited<ReturnType<WeChatTransport["pollMessages"]>>;
+      try {
+        pollResult = await pollTransport.pollMessages({
+          timeoutMs: DEFAULT_LONG_POLL_TIMEOUT_MS,
+          minCreatedAtMs: this.bridgeStartedAtMs - MESSAGE_START_GRACE_MS,
+        });
+      } catch (error) {
+        const classification = classifyWechatTransportError(error);
+        if (!classification.retryable) {
+          throw error;
+        }
+
+        consecutivePollFailures += 1;
+        const delayMs = computePollRetryDelayMs(consecutivePollFailures);
+        const errorText = describeWechatTransportError(error);
+        const statusDetails =
+          typeof classification.statusCode === "number"
+            ? ` status=${classification.statusCode}`
+            : "";
+        logError(
+          `WeChat long poll failed (${classification.kind}${statusDetails}, attempt ${consecutivePollFailures}). Retrying in ${formatDuration(delayMs)}. ${errorText}`,
+        );
+        this.daemonLog(
+          `poll_retry: kind=${classification.kind}${statusDetails} attempt=${consecutivePollFailures} delay_ms=${delayMs} error=${truncatePreview(errorText, 400)}`,
+        );
+        await delay(delayMs);
+        continue;
+      }
+
+      if (consecutivePollFailures > 0) {
+        log(`WeChat long poll recovered after ${consecutivePollFailures} transient error(s).`);
+        this.daemonLog(`poll_recovered: failures=${consecutivePollFailures}`);
+        consecutivePollFailures = 0;
+      }
+
+      if (pollResult.messages.length > 0 && this.outbound.hasPending()) {
+        await this.outbound.flushPending();
+      }
+
+      if (pollResult.ignoredBacklogCount > 0) {
+        this.daemonLog(`ignored_startup_backlog: count=${pollResult.ignoredBacklogCount}`);
+        if (!this.backlogNoticeSent) {
+          this.backlogNoticeSent = true;
+          await this.queueMessage(
+            this.authorizedUserId,
+            t("bridge.backlogIgnored", {
+              count: pollResult.ignoredBacklogCount,
+              graceSeconds: Math.round(MESSAGE_START_GRACE_MS / 1000),
+            }),
+            "notice",
+          );
+        }
+      }
+
+      for (const message of pollResult.messages) {
+        try {
+          await this.inbound.handleInboundMessage(message);
+        } catch (error) {
+          const errorText = error instanceof Error ? error.message : String(error);
+          logError(errorText);
+          this.daemonLog(`inbound_error: ${errorText}`);
+          await this.queueMessage(
+            message.senderId,
+            formatUserFacingInboundError({
+              adapter: this.slotManager.activeAdapter ?? "codex",
+              cwd: this.cwd,
+              errorText,
+            }),
+            "inbound_error",
+          );
+        }
+      }
+    }
+  }
+
+  async shutdown(): Promise<void> {
+    if (!this.shutdownPromise) {
+      this.shutdownPromise = this.cleanup();
+    }
+    await this.shutdownPromise;
+  }
+
+  private async cleanup(): Promise<void> {
+    this.daemonLog("shutdown_started");
+    // Stop accepting new channel work and abort an in-flight long poll before
+    // waiting for queued sends or adapter disposal. Otherwise Ctrl+C can leave
+    // the process alive until the 35-second poll timeout and retain the daemon
+    // endpoint for the next startup to clean up.
+    await this.channel.stop();
+    try {
+      await this.channelDriver.endAllTyping?.();
+    } catch {
+      // Best effort shutdown.
+    }
+    clearDaemonEndpoint();
+
+    for (const slot of this.slotManager.allSlots()) {
+      try {
+        await slot.outputBatcher.flushNow();
+      } catch {
+        // Best effort flush.
+      }
+    }
+    await this.outbound.waitForForwardTasks();
+    await this.outbound.drainSendChains();
+    // An approved restart keeps the planned windows' companions alive: the new
+    // daemon adopts them and their terminals stay open. Companions outside the
+    // plan are disposed instead of waiting out a reconnect grace with no slot
+    // to attach to.
+    const plan = readRestartPlan(this.deps.restartPlanFile);
+    const plannedKeys = new Set(
+      (plan?.slots ?? []).map((slot) =>
+        `${path.resolve(slot.cwd)}\u0000${slot.adapter}\u0000${slot.instance ?? 1}`),
+    );
+    for (const slot of this.slotManager.clear()) {
+      const slotKey = `${path.resolve(slot.cwd)}\u0000${slot.adapter}\u0000${slot.instance}`;
+      if (plannedKeys.has(slotKey)) {
+        this.daemonLog(
+          `shutdown_kept_companion: adapter=${slot.adapter} instance=${slot.instance} cwd=${slot.cwd}`,
+        );
+        continue;
+      }
+      try {
+        await slot.runtime.dispose();
+      } catch {
+        // Best effort shutdown.
+      }
+      slot.controller.clearLocalClientEndpoint();
+    }
+
+    await this.ipcServer.close();
+    clearDaemonEndpoint();
+    this.daemonLog("shutdown_complete");
+  }
+
+  async handleDaemonRequest(request: DaemonRequest): Promise<unknown> {
+    switch (request.command) {
+      case "status":
+        return this.getStatus();
+      case "shutdown":
+        setTimeout(() => {
+          void this.shutdown().finally(() => process.exit(0));
+        }, 0);
+        return { shuttingDown: true };
+      case "ensure_slot":
+        return await this.ensureWorkspaceSlot(request);
+      case "promote":
+        return this.promote(request.cwd);
+      case "switch_adapter":
+        return await this.slotManager.ensureSlot(request.adapter, {
+          profile: request.profile,
+          cliArgs: request.cliArgs,
+          openVisible: request.openVisible ?? true,
+          sessionStartMode: request.sessionStartMode,
+          reuseExistingVisible: request.reuseExistingVisible ?? true,
+        });
+      case "send_text":
+        return await this.handleDaemonSendText(request);
+      case "forward_input":
+        return await this.inbound.forwardInput(request);
+      case "select_slot":
+        return this.selectSlotForRestore(request);
+      case "announce_restore":
+        return await this.announceRestore();
+    }
+  }
+
+  /**
+   * Make a numbered window current without going through the message path.
+   * The restart helper used to send `/2` as forwarded input, which the CLI
+   * could treat as a chat message and then warn that it was never submitted.
+   */
+  private selectSlotForRestore(
+    request: Extract<DaemonRequest, { command: "select_slot" }>,
+  ): { selected: boolean; adapter?: DaemonAdapterKind; instance?: number; cwd?: string } {
+    const slots = this.slotManager;
+    const cwd = request.cwd ?? slots.activeCwd;
+    const adapter = request.adapter ?? slots.activeAdapter;
+    if (!adapter) {
+      return { selected: false };
+    }
+    const slot = slots
+      .slotsIn(cwd)
+      .find((candidate) => candidate.adapter === adapter && candidate.instance === request.instance);
+    if (!slot) {
+      return { selected: false };
+    }
+    const selected = slots.selectSlot(slot, "explicit_switch");
+    return { selected, adapter: slot.adapter, instance: slot.instance, cwd: slot.cwd };
+  }
+
+  /** Name every window the restart restored, with its session title. */
+  async announceRestore(): Promise<{ sent: boolean }> {
+    // A restored companion takes a moment to answer the resume list; wait for
+    // every window, including the one that just connected, so the summary
+    // carries titles instead of bare paths.
+    await this.slotManager.refreshSessionTitlesForAnnouncement();
+    const entries = this.slotManager.selectableSlots();
+    if (entries.length === 0) {
+      return { sent: false };
+    }
+    const current = this.slotManager.getActiveSlot();
+    const list = entries
+      .map(({ index, slot }) => {
+        const location = this.slotManager.windowLocation(slot);
+        const title = this.slotManager.sessionTitleOf(slot);
+        const marker = slot === current ? "👉 " : "";
+        const name = title
+          ? t("context.replyLocation", {
+              location,
+              title: truncatePreview(title, 48),
+            })
+          : t("context.replyLocationNoTitle", { location });
+        return `${marker}${formatWindowIndex(index)} ${name}`;
+      })
+      .join("\n");
+    await this.queueMessage(
+      this.authorizedUserId,
+      t("daemon.restore.summary", { list }),
+      "notice",
+    );
+    return { sent: true };
+  }
+
+  async handleDaemonSendText(
+    request: Extract<DaemonRequest, { command: "send_text" }>,
+  ): Promise<DaemonSendTextResult> {
+    if (!request.text.trim()) {
+      throw new Error("send_text requires non-empty text.");
+    }
+    if (request.channel && request.channel !== this.channelId) {
+      throw new Error(`${this.channelId}-daemon cannot send to ${request.channel}.`);
+    }
+    const context = request.context ?? "message";
+    if (!isChannelSendKind(context)) {
+      throw new Error(
+        `Invalid send_text context: ${JSON.stringify(request.context)}. Valid contexts: ${CHANNEL_SEND_KINDS.join(", ")}.`,
+      );
+    }
+    const target = this.channelDriver.capabilities.multiConversation
+      ? {
+          ...this.channelDriver.directConversation(request.recipientId),
+          ...(request.conversationId && request.conversationId !== request.recipientId
+            ? { conversationId: request.conversationId }
+            : {}),
+          ...(request.metadata ? { metadata: request.metadata } : {}),
+        }
+      : undefined;
+    const sent = await this.queueMessage(
+      request.recipientId,
+      request.text,
+      context,
+      target,
+    );
+    return {
+      sent,
+      recipientId: request.recipientId,
+      ...(request.conversationId ? { conversationId: request.conversationId } : {}),
+    };
+  }
+
+  /**
+   * A launcher (or a Codex attach) asked for a window. It becomes current
+   * when it opens in the current workspace or nothing is current yet; a
+   * window elsewhere follows the push once it connects, so the operator's
+   * next message answers the window they just opened. The bridge mode
+   * decides whether the window may join at all.
+   */
+  private async ensureWorkspaceSlot(
+    request: Extract<DaemonRequest, { command: "ensure_slot" }>,
+  ): Promise<EnsureSlotResult> {
+    const slots = this.slotManager;
+    const activate = slots.isActiveWorkspace(request.cwd) || !slots.getActiveSlot();
+    const known = slots.hasWorkspace(request.cwd);
+    // Take over a slot of this type whose window is gone (closing, or opened
+    // remotely and not connected yet); otherwise this is a new window. Never
+    // reset the session of a window that is already running.
+    const opensWindow = request.boundToWindow === true || Boolean(request.codexAttach);
+    const idle = opensWindow && !request.codexAttach
+      ? slots.instancesOf(request.cwd, request.adapter).find((slot) =>
+        !slot.attached && !this.isVisibleClientAlive(slot.cwd, slot.adapter, slot.instance))
+      : undefined;
+    const result = await slots.ensureSlot(request.adapter, {
+      cwd: request.cwd,
+      activate,
+      boundToWindow: request.boundToWindow,
+      codexAttach: request.codexAttach,
+      profile: request.profile,
+      cliArgs: request.cliArgs,
+      openVisible: request.openVisible ?? true,
+      sessionStartMode: request.sessionStartMode,
+      reuseExistingVisible: request.reuseExistingVisible ?? true,
+      awaitCompanion: request.awaitCompanion,
+      ...(idle ? { instance: idle.instance } : opensWindow ? { newInstance: true } : {}),
+    });
+    if (result.refused) {
+      this.daemonLog(`launcher_refused: adapter=${request.adapter} cwd=${request.cwd} reason=${result.refused}`);
+      return result;
+    }
+    if (!activate && result.created) {
+      this.daemonLog(`workspace_slot_started: cwd=${request.cwd} adapter=${request.adapter} new_workspace=${!known}`);
+      // The window that just connected is the last thing the chat learned
+      // about, so the next message goes there. A successful follow already
+      // announced the move; a window whose own notice made it current while
+      // connecting needs no second announcement either.
+      const slot = slots.getSlot(request.cwd, request.adapter, result.instance);
+      const source = slot
+        ? slots.slotDisplayName(slot)
+        : `${slots.workspaceLabel(request.cwd)}/${slotName({
+            adapter: request.adapter,
+            instance: result.instance,
+          })}`;
+      const followed = slot
+        ? slots.isCurrentSlot(slot) || slots.followPushedSlot(slot)
+        : false;
+      if (!followed && !result.upgradedTo) {
+        await this.queueMessage(
+          this.authorizedUserId,
+          t("daemon.workspace.connected", { source }),
+        );
+      }
+    }
+    if (
+      activate && result.created && !isSameWorkspace(request.cwd, this.cwd) &&
+      request.adapter !== "claude"
+    ) {
+      // The first window after a restart has no previous selection to move
+      // away from, so `selectSlot` stays silent; tell the operator it is back.
+      // Claude names the restored conversation itself, with its window prefix
+      // and session title, so this generic line would only repeat it.
+      const slot = slots.getSlot(request.cwd, request.adapter, result.instance);
+      const source = slot
+        ? slots.slotDisplayName(slot)
+        : `${slots.workspaceLabel(request.cwd)}/${slotName({
+            adapter: request.adapter,
+            instance: result.instance,
+          })}`;
+      await this.queueMessage(
+        this.authorizedUserId,
+        t("daemon.workspace.restored", { source }),
+      );
+    }
+    return result;
+  }
+
+  getSlotState(adapter: DaemonAdapterKind): {
+    active: boolean;
+    hasActiveTask: boolean;
+    activeConversationId?: string;
+    lastConversationId?: string;
+  } | null {
+    const slot = this.slotManager.getSlot(this.slotManager.activeCwd, adapter);
+    if (!slot) return null;
+    return {
+      active: this.slotManager.activeAdapter === adapter,
+      hasActiveTask: slot.turns.hasActiveTask,
+      ...(slot.turns.activeConversation?.conversationId
+        ? { activeConversationId: slot.turns.activeConversation.conversationId }
+        : {}),
+      ...(slot.turns.lastConversation?.conversationId
+        ? { lastConversationId: slot.turns.lastConversation.conversationId }
+        : {}),
+    };
+  }
+
+  private resolveSlotOutputTarget(slot: DaemonSlot): ChannelConversationRef {
+    return slot.turns.resolveTarget(this.fallbackConversation);
+  }
+
+  /** Entry point for one inbound channel message; also driven directly by tests. */
+  handleInboundMessage(message: BridgeInboundMessage): Promise<void> {
+    return this.inbound.handleInboundMessage(message);
+  }
+
+  private queueMessage(
+    senderId: string,
+    text: string,
+    context: ChannelSendKind = "message",
+    targetOverride?: ChannelConversationRef,
+  ): Promise<boolean> {
+    return this.outbound.queueMessage(senderId, text, context, targetOverride);
+  }
+}
+
+/**
+ * A daemon for this channel is already running. A launcher-started
+ * (ephemeral) daemon steps aside; `wechat-daemon` promotes the running one to
+ * a persistent daemon homed in this directory instead of replacing it.
+ * Returns true when this process has nothing left to do.
+ */
+async function joinRunningDaemon(options: DaemonCliOptions): Promise<boolean> {
+  let endpoint = readDaemonEndpoint();
+  if (options.ephemeral && (!endpoint || !(await isDaemonEndpointAlive(endpoint)))) {
+    // An approved restart removes the endpoint while the resident daemon is
+    // swapping processes. Do not start a competing ephemeral daemon in that
+    // gap; wait for the resident to publish its new endpoint.
+    const restartLock = readDaemonRestartLock();
+    if (restartLock) {
+      const deadline = Math.min(restartLock.expiresAtMs, Date.now() + 30_000);
+      while (Date.now() < deadline) {
+        await delay(250);
+        const candidate = readDaemonEndpoint();
+        if (candidate && (await isDaemonEndpointAlive(candidate))) {
+          endpoint = candidate;
+          break;
+        }
+      }
+    }
+  }
+  if (!endpoint || (endpoint.channelId ?? "wechat") !== (options.channelId ?? "wechat")) {
+    return false;
+  }
+  if (!(await isDaemonEndpointAlive(endpoint))) {
+    return false;
+  }
+  if (options.ephemeral) {
+    appendDaemonLog(`ephemeral_start_skipped: running_pid=${endpoint.pid}`);
+    return true;
+  }
+  const promoted = await sendDaemonRequest(endpoint, { command: "promote", cwd: options.cwd });
+  if (!promoted.ok) {
+    throw new Error(`Could not reach the running daemon (pid ${endpoint.pid}): ${promoted.error ?? "no response"}`);
+  }
+  if (options.initialAdapter) {
+    await sendDaemonRequest(
+      endpoint,
+      {
+        command: "ensure_slot",
+        adapter: options.initialAdapter,
+        cwd: options.cwd,
+        profile: options.profile,
+        openVisible: options.openVisible,
+      },
+      { timeoutMs: 45_000 },
+    );
+  }
+  process.stdout.write(`${t("daemon.cli.promoted", {
+    channel: options.channelId ?? "wechat",
+    pid: endpoint.pid,
+    cwd: options.cwd,
+    log: BRIDGE_LOG_FILE,
+  })}\n`);
+  return true;
+}
+
+export async function runDaemon(
+  options: DaemonCliOptions,
+): Promise<void> {
+  const channelId = options.channelId ?? "wechat";
+  prepareChannel(channelId, (message) => log(message));
+  if (await joinRunningDaemon(options)) {
+    return;
+  }
+  loadEmojiBindings();
+  await cleanupDaemonBeforeStart({ cwd: options.cwd });
+  const cleanupResult = await cleanupSingleBridgeBeforeDaemon();
+  const reapedPeerPids = await reapPeerBridgeProcesses({
+    logger: (message) => appendDaemonLog(message),
+  });
+  if (reapedPeerPids.length > 0) {
+    log(`Cleaned ${reapedPeerPids.length} peer bridge process(es): ${reapedPeerPids.join(", ")}`);
+  }
+  const reapedOpencodePids = await reapOrphanedOpencodeProcesses({
+    logger: (message) => appendDaemonLog(message),
+  });
+  if (reapedOpencodePids.length > 0) {
+    log(`Cleaned ${reapedOpencodePids.length} orphaned OpenCode process(es): ${reapedOpencodePids.join(", ")}`);
+  }
+  const setup = await setupChannel(channelId, {
+    cwd: options.cwd,
+    log,
+    logError,
+  });
+
+  const daemon = new BridgeDaemon({
+    cwd: options.cwd,
+    profile: options.profile,
+    setup,
+  });
+  daemon.setEphemeral(options.ephemeral === true);
+  if (cleanupResult.action === "stopped" && isDaemonAdapterKind(cleanupResult.lock.adapter)) {
+    daemon.takenOverAdapter = cleanupResult.lock.adapter;
+  }
+  await daemon.startIpcServer();
+  daemon.startWindowWatch();
+  if (options.ephemeral) {
+    daemon.startIdleWatch();
+  }
+  try {
+    let shutdownInProgress = false;
+    const handleSignal = (signal: string) => {
+      if (shutdownInProgress) {
+        log(`Received ${signal} during shutdown, forcing exit.`);
+        process.exit(1);
+      }
+      shutdownInProgress = true;
+      log(`Received ${signal}. Stopping daemon.`);
+      // Remove this process's endpoint synchronously so a new terminal can be
+      // started immediately even if asynchronous adapter cleanup takes time.
+      clearDaemonEndpoint();
+      void daemon.shutdown().finally(() => process.exit(0));
+    };
+    process.on("SIGINT", () => handleSignal("SIGINT"));
+    process.on("SIGTERM", () => handleSignal("SIGTERM"));
+    process.on("SIGHUP", () => handleSignal("SIGHUP"));
+    if (process.platform === "win32") {
+      process.on("SIGBREAK", () => handleSignal("SIGBREAK"));
+    }
+    process.on("exit", () => {
+      clearDaemonEndpoint();
+    });
+
+    await daemon.runPollLoop(() => daemon.restoreAfterRestart(options));
+  } catch (error) {
+    // Abnormal exit (poll loop failure, initial adapter failure): dispose the
+    // slot runtimes so adapter child processes are not stranded as orphans.
+    await daemon.shutdown().catch(() => undefined);
+    throw error;
+  }
+}
+
+export async function main(argv: string[] = process.argv.slice(2)): Promise<void> {
+  if (argv.includes("--doctor")) {
+    const { runDoctorCheck } = await import("../utils/doctor.ts");
+    await runDoctorCheck(argv, { mode: "daemon" });
+    process.exit(0);
+  }
+  try {
+    await runDaemon(parseDaemonCliArgs(argv));
+  } catch (error) {
+    logError(error instanceof Error ? error.message : String(error));
+    process.exit(1);
+  }
+}
+
+const isDirectRun = isDirectModuleRun(
+  import.meta.url,
+  process.argv,
+  (import.meta as ImportMeta & { main?: boolean }).main,
+);
+if (isDirectRun) {
+  void main();
+}

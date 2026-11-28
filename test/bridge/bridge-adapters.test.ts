@@ -1,0 +1,3633 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (c) 2026 UNLINEARITY <unlinearity@gmail.com>
+// Source: https://github.com/UNLINEARITY/CLI-WeChat-Bridge
+// This file is part of CLI-WeChat-Bridge. Modifications and derivative works
+// must be released under AGPL-3.0-or-later with full source code; see
+// LICENSE.txt. Network services built on it must offer source to users.
+import { setLocale } from "../../src/i18n/index.ts";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+import { beforeEach, afterEach, describe, expect, test } from "bun:test";
+
+import {
+  buildCliEnvironment,
+  buildClaudeCliArgs,
+  buildCodexCliArgs,
+  buildCodexApprovalRequest,
+  buildCodexPermissionsRequestApprovalResponse,
+  buildCodexUserInputRequest,
+  buildPtySpawnOptions,
+  createBridgeAdapter,
+  extractCodexFinalTextFromItem,
+  extractCodexThreadFollowIdFromStatusChanged,
+  extractCodexThreadStartedThreadId,
+  extractCodexUserMessageText,
+  findRecentCodexSessionFileForCwd,
+  getCodexApprovalAutoResponse,
+  getCodexOutboundAttachmentDenyMessage,
+  hasClaudeNoAltScreenOption,
+  isClaudeInvalidResumeError,
+  listCodexResumeThreads,
+  matchesCodexSessionMeta,
+  resolveDefaultAdapterCommand,
+  resolveSpawnTarget,
+  shouldAutoCompleteCodexRemoteTurnAfterFinalReply,
+  shouldIgnoreCodexSessionReplayEntry,
+  shouldRecoverCodexStaleBusyState,
+} from "../../src/bridge/bridge-adapters.ts";
+import { CodexPtyAdapter } from "../../src/bridge/bridge-adapters.codex.ts";
+import {
+  ensureClaudeWorkspaceTrustAccepted,
+  normalizeClaudeProjectConfigKey,
+} from "../../src/bridge/bridge-adapters.claude.ts";
+import { buildAttachmentInboundPrompt } from "../../src/bridge/outbound-attachments.ts";
+
+beforeEach(() => setLocale("en"));
+
+const tempDirectories: string[] = [];
+const originalHome = process.env.HOME;
+const originalUserProfile = process.env.USERPROFILE;
+
+function makeTempDirectory(): string {
+  const directory = fs.mkdtempSync(
+    path.join(os.tmpdir(), "wechat-bridge-adapter-test-"),
+  );
+  tempDirectories.push(directory);
+  return directory;
+}
+
+function writeFile(filePath: string): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, "", "utf-8");
+}
+
+function writeTextFile(filePath: string, content: string): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, content, "utf-8");
+}
+
+function wait(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+afterEach(() => {
+  process.env.HOME = originalHome;
+  process.env.USERPROFILE = originalUserProfile;
+  while (tempDirectories.length > 0) {
+    const directory = tempDirectories.pop();
+    if (!directory) {
+      continue;
+    }
+
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+
+describe("resolveSpawnTarget", () => {
+  test("keeps an explicit executable path unchanged", () => {
+    const tempDir = makeTempDirectory();
+    const executableName = process.platform === "win32" ? "tool.exe" : "tool";
+    const executablePath = path.join(tempDir, executableName);
+    writeFile(executablePath);
+
+    const target = resolveSpawnTarget(executablePath, "codex");
+
+    expect(target.file).toBe(path.resolve(executablePath));
+    expect(target.args).toEqual([]);
+  });
+
+  test("prefers cmd launcher over ps1 on Windows when vendor exe is missing", () => {
+    if (process.platform !== "win32") {
+      return;
+    }
+
+    const tempDir = makeTempDirectory();
+    const npmBinDirectory = path.join(tempDir, "npm");
+    const cmdPath = path.join(npmBinDirectory, "codex.cmd");
+    const ps1Path = path.join(npmBinDirectory, "codex.ps1");
+    writeFile(cmdPath);
+    writeFile(ps1Path);
+
+    const target = resolveSpawnTarget("codex", "codex", {
+      platform: "win32",
+      env: {
+        PATH: npmBinDirectory,
+        ComSpec: "C:\\Windows\\System32\\cmd.exe",
+        PATHEXT: ".COM;.EXE;.BAT;.CMD;.PS1",
+      },
+    });
+
+    expect(target.file.toLowerCase()).toBe("c:\\windows\\system32\\cmd.exe");
+    expect(target.args).toHaveLength(4);
+    expect(target.args[3]).toContain("codex.cmd");
+    expect(target.args[3]).not.toContain("codex.ps1");
+  });
+
+  test("prefers bundled vendor exe for codex on Windows", () => {
+    if (process.platform !== "win32") {
+      return;
+    }
+
+    const tempDir = makeTempDirectory();
+    const npmBinDirectory = path.join(tempDir, "npm");
+    const launcherPath = path.join(npmBinDirectory, "codex.cmd");
+    const vendorExePath = path.join(
+      npmBinDirectory,
+      "node_modules",
+      "@openai",
+      ".codex-test",
+      "node_modules",
+      "@openai",
+      "codex-win32-x64",
+      "vendor",
+      "x86_64-pc-windows-msvc",
+      "codex",
+      "codex.exe",
+    );
+    writeFile(launcherPath);
+    writeFile(vendorExePath);
+
+    const target = resolveSpawnTarget("codex", "codex", {
+      platform: "win32",
+      env: {
+        PATH: npmBinDirectory,
+        ComSpec: "C:\\Windows\\System32\\cmd.exe",
+        PATHEXT: ".COM;.EXE;.BAT;.CMD;.PS1",
+      },
+    });
+
+    expect(target.file).toBe(vendorExePath);
+    expect(target.args).toEqual([]);
+  });
+
+  test("prefers the installed package vendor exe before hidden staging directories", () => {
+    if (process.platform !== "win32") {
+      return;
+    }
+
+    const tempDir = makeTempDirectory();
+    const npmBinDirectory = path.join(tempDir, "npm");
+    const launcherPath = path.join(npmBinDirectory, "codex.cmd");
+    const packageVendorExePath = path.join(
+      npmBinDirectory,
+      "node_modules",
+      "@openai",
+      "codex",
+      "node_modules",
+      "@openai",
+      "codex-win32-x64",
+      "vendor",
+      "x86_64-pc-windows-msvc",
+      "codex",
+      "codex.exe",
+    );
+    const hiddenVendorExePath = path.join(
+      npmBinDirectory,
+      "node_modules",
+      "@openai",
+      ".codex-test",
+      "node_modules",
+      "@openai",
+      "codex-win32-x64",
+      "vendor",
+      "x86_64-pc-windows-msvc",
+      "codex",
+      "codex.exe",
+    );
+    writeFile(launcherPath);
+    writeFile(packageVendorExePath);
+    writeFile(hiddenVendorExePath);
+
+    const target = resolveSpawnTarget("codex", "codex", {
+      platform: "win32",
+      env: {
+        PATH: npmBinDirectory,
+        ComSpec: "C:\\Windows\\System32\\cmd.exe",
+        PATHEXT: ".COM;.EXE;.BAT;.CMD;.PS1",
+      },
+    });
+
+    expect(target.file).toBe(packageVendorExePath);
+    expect(target.args).toEqual([]);
+  });
+
+  test("passes forwarded exec args through the cmd wrapper on Windows", () => {
+    if (process.platform !== "win32") {
+      return;
+    }
+
+    const tempDir = makeTempDirectory();
+    const npmBinDirectory = path.join(tempDir, "npm");
+    const cmdPath = path.join(npmBinDirectory, "codex.cmd");
+    writeFile(cmdPath);
+
+    const target = resolveSpawnTarget("codex", "codex", {
+      platform: "win32",
+      env: {
+        PATH: npmBinDirectory,
+        ComSpec: "C:\\Windows\\System32\\cmd.exe",
+        PATHEXT: ".COM;.EXE;.BAT;.CMD;.PS1",
+      },
+      forwardArgs: ["exec", "--json", "hello"],
+    });
+
+    expect(target.file.toLowerCase()).toBe("c:\\windows\\system32\\cmd.exe");
+    expect(target.args[3]).toContain("codex.cmd");
+    expect(target.args[3]).toContain("exec");
+    expect(target.args[3]).toContain("--json");
+    expect(target.args[3]).toContain("hello");
+  });
+
+  test("launches claude.exe directly on Windows", () => {
+    if (process.platform !== "win32") {
+      return;
+    }
+
+    const tempDir = makeTempDirectory();
+    const binDirectory = path.join(tempDir, "bin");
+    const claudeExePath = path.join(binDirectory, "claude.exe");
+    writeFile(claudeExePath);
+
+    const target = resolveSpawnTarget("claude", "claude", {
+      platform: "win32",
+      env: {
+        PATH: binDirectory,
+        ComSpec: "C:\\Windows\\System32\\cmd.exe",
+        PATHEXT: ".COM;.EXE;.BAT;.CMD;.PS1",
+      },
+    });
+
+    expect(target.file).toBe(claudeExePath);
+    expect(target.args).toEqual([]);
+  });
+});
+
+describe("resolveDefaultAdapterCommand", () => {
+  test("keeps codex and claude defaults unchanged", () => {
+    expect(resolveDefaultAdapterCommand("codex", { platform: "linux" })).toBe("codex");
+    expect(resolveDefaultAdapterCommand("claude", { platform: "darwin" })).toBe("claude");
+  });
+
+});
+
+describe("buildCliEnvironment", () => {
+  test("passes through the full Windows CLI environment for codex and claude", () => {
+    const env = buildCliEnvironment("codex", {
+      platform: "win32",
+      env: {
+        PATH: "C:\\tools",
+        USERPROFILE: "C:\\Users\\tester",
+        FOO: "bar",
+        ANTHROPIC_BASE_URL: "https://relay.example.com",
+        ANTHROPIC_AUTH_TOKEN: "sk-test",
+      },
+    });
+
+    expect(env.PATH).toBe("C:\\tools");
+    expect(env.HOME).toBe("C:\\Users\\tester");
+    expect(env.FOO).toBe("bar");
+    expect(env.ANTHROPIC_BASE_URL).toBe("https://relay.example.com");
+    expect(env.ANTHROPIC_AUTH_TOKEN).toBe("sk-test");
+    expect(env.NO_PROXY).toBe("127.0.0.1,localhost,::1");
+    expect(env.no_proxy).toBe("127.0.0.1,localhost,::1");
+  });
+
+  test("passes through the non-Windows CLI environment", () => {
+    const env = buildCliEnvironment("claude", {
+      platform: "linux",
+      env: {
+        PATH: "/usr/bin",
+        HOME: "/home/tester",
+        FOO: "bar",
+      },
+    });
+
+    expect(env.PATH).toBe("/usr/bin");
+    expect(env.HOME).toBe("/home/tester");
+    expect(env.FOO).toBe("bar");
+    expect(env.NO_PROXY).toBe("127.0.0.1,localhost,::1");
+    expect(env.no_proxy).toBe("127.0.0.1,localhost,::1");
+  });
+
+  test("preserves existing no_proxy values while adding local loopback hosts", () => {
+    const env = buildCliEnvironment("codex", {
+      platform: "linux",
+      env: {
+        PATH: "/usr/bin",
+        HOME: "/home/tester",
+        NO_PROXY: "example.com,localhost",
+        no_proxy: "internal.test,127.0.0.1",
+      },
+    });
+
+    expect(env.NO_PROXY).toBe("example.com,localhost,127.0.0.1,::1");
+    expect(env.no_proxy).toBe("internal.test,127.0.0.1,localhost,::1");
+  });
+});
+
+describe("buildPtySpawnOptions", () => {
+  test("enables ConPTY only on Windows builds that support it", () => {
+    expect(
+      (buildPtySpawnOptions({
+        cwd: "C:\\repo",
+        env: { TERM: "xterm-256color" },
+        platform: "win32",
+        osRelease: "10.0.26200",
+      }) as any).useConpty,
+    ).toBe(true);
+
+    expect(
+      (buildPtySpawnOptions({
+        cwd: "C:\\repo",
+        env: { TERM: "xterm-256color" },
+        platform: "win32",
+        osRelease: "10.0.17763",
+      }) as any).useConpty,
+    ).toBeUndefined();
+
+    expect(
+      (buildPtySpawnOptions({
+        cwd: "/repo",
+        env: { TERM: "xterm-256color" },
+        platform: "linux",
+      }) as any).useConpty,
+    ).toBeUndefined();
+  });
+});
+
+describe("matchesCodexSessionMeta", () => {
+  test("matches the expected cwd and thread id", () => {
+    const startedAtMs = Date.parse("2026-03-22T15:00:00.000Z");
+    const cwd = "C:\\workspace\\wechat-bridge";
+
+    expect(
+      matchesCodexSessionMeta(
+        {
+          id: "thread_123",
+          cwd,
+          source: "cli",
+          timestamp: "2026-03-22T15:00:02.000Z",
+        },
+        {
+          cwd,
+          startedAtMs,
+          threadId: "thread_123",
+        },
+      ),
+    ).toBe(true);
+  });
+
+  test("rejects a session from the same cwd when the source does not match", () => {
+    const startedAtMs = Date.parse("2026-03-22T15:00:00.000Z");
+    const cwd = "C:\\workspace\\wechat-bridge";
+
+    expect(
+      matchesCodexSessionMeta(
+        {
+          id: "thread_123",
+          cwd,
+          source: { custom: "cli" },
+          timestamp: "2026-03-22T15:00:02.000Z",
+        },
+        {
+          cwd,
+          startedAtMs,
+          sessionSource: "wechat_bridge",
+        },
+      ),
+    ).toBe(false);
+  });
+
+  test("rejects a session that started too far before the bridge session", () => {
+    const startedAtMs = Date.parse("2026-03-22T15:00:00.000Z");
+    const cwd = "C:\\workspace\\wechat-bridge";
+
+    expect(
+      matchesCodexSessionMeta(
+        {
+          id: "thread_999",
+          cwd,
+          source: "wechat_bridge",
+          timestamp: "2026-03-22T14:55:00.000Z",
+        },
+        {
+          cwd,
+          startedAtMs,
+          sessionSource: "wechat_bridge",
+        },
+      ),
+    ).toBe(false);
+  });
+});
+
+describe("buildCodexApprovalRequest", () => {
+  test("formats command execution approvals for WeChat", () => {
+    const request = buildCodexApprovalRequest(
+      "item/commandExecution/requestApproval",
+      {
+        command: "git push origin main",
+        cwd: "C:\\repo",
+        reason: "Network access is required to push this branch.",
+      },
+    );
+
+    expect(request).toEqual({
+      source: "cli",
+      summary:
+        "Codex needs approval before running a command: Network access is required to push this branch.",
+      commandPreview: "git push origin main (C:\\repo)",
+      extraDecisions: ["always", "abort"],
+    });
+  });
+
+  test("formats file change approvals for WeChat", () => {
+    const request = buildCodexApprovalRequest(
+      "item/fileChange/requestApproval",
+      {
+        grantRoot: "C:\\repo\\generated",
+        reason: "Extra write access is required for generated assets.",
+      },
+    );
+
+    expect(request).toEqual({
+      source: "cli",
+      summary:
+        "Codex needs approval before applying a file change: Extra write access is required for generated assets.",
+      commandPreview: "C:\\repo\\generated",
+      extraDecisions: ["always", "abort"],
+    });
+  });
+
+  test("detects outbound attachment staging approvals", () => {
+    expect(
+      getCodexOutboundAttachmentDenyMessage(
+        "item/commandExecution/requestApproval",
+        {
+          command:
+            'cp "C:/Users/unlin/Desktop/report.docx" "C:/Users/unlin/.cli-bridge/outbound-attachments/2026-05-23/report.docx"',
+        },
+      ),
+    ).toContain("original absolute local file path");
+
+    expect(
+      getCodexOutboundAttachmentDenyMessage(
+        "item/fileChange/requestApproval",
+        {
+          grantRoot:
+            "C:\\Users\\unlin\\.claude\\channels\\wechat\\outbound-attachments\\2026-05-23",
+        },
+      ),
+    ).toContain("original absolute local file path");
+
+    expect(
+      getCodexOutboundAttachmentDenyMessage(
+        "item/permissions/requestApproval",
+        {
+          permissions: {
+            fileSystem: {
+              write: [
+                "C:\\Users\\unlin\\.cli-bridge\\outbound-attachments\\2026-05-23",
+              ],
+            },
+          },
+        },
+      ),
+    ).toContain("original absolute local file path");
+
+    expect(
+      getCodexOutboundAttachmentDenyMessage(
+        "item/commandExecution/requestApproval",
+        {
+          command:
+            'ls "C:/Users/unlin/.cli-bridge/outbound-attachments/2026-05-23"',
+        },
+      ),
+    ).toBeNull();
+  });
+
+  test("formats and resolves Codex request_permissions prompts", () => {
+    expect(
+      buildCodexApprovalRequest("item/permissions/requestApproval", {
+        reason: "Need to inspect generated files.",
+        permissions: {
+          network: {
+            enabled: true,
+          },
+          fileSystem: {
+            read: ["C:\\repo\\generated"],
+            write: ["C:\\repo\\generated"],
+          },
+        },
+      }),
+    ).toEqual({
+      source: "cli",
+      summary:
+        "Codex needs approval before granting extra permissions: Need to inspect generated files.",
+      commandPreview:
+        "network access; read: C:\\repo\\generated; write: C:\\repo\\generated",
+      extraDecisions: ["always", "abort"],
+    });
+
+    expect(buildCodexPermissionsRequestApprovalResponse()).toEqual({
+      permissions: {},
+      scope: "turn",
+    });
+    expect(
+      buildCodexPermissionsRequestApprovalResponse(
+        {
+          permissions: {
+            network: {
+              enabled: true,
+            },
+            fileSystem: {
+              read: null,
+              write: ["C:\\repo\\generated"],
+            },
+          },
+        },
+        "confirm",
+      ),
+    ).toEqual({
+      permissions: {
+        network: {
+          enabled: true,
+        },
+        fileSystem: {
+          read: null,
+          write: ["C:\\repo\\generated"],
+        },
+      },
+      scope: "turn",
+    });
+    expect(
+      buildCodexPermissionsRequestApprovalResponse(
+        {
+          permissions: {
+            network: {
+              enabled: true,
+            },
+          },
+        },
+        "confirm",
+        { strictAutoReview: true },
+      ),
+    ).toEqual({
+      permissions: {
+        network: {
+          enabled: true,
+        },
+      },
+      scope: "turn",
+      strictAutoReview: true,
+    });
+  });
+
+  test("auto-approves Codex requests through the shared policy", () => {
+    const context = { workspace: "/repo", env: {} };
+    const command = (cmd: string, extra: Record<string, unknown> = {}) =>
+      getCodexApprovalAutoResponse("item/commandExecution/requestApproval",
+        { command: cmd, cwd: "/repo", availableDecisions: ["accept", "cancel"], ...extra }, context);
+
+    expect(getCodexApprovalAutoResponse("item/commandExecution/requestApproval",
+      { command: "rg \"TODO\" src", cwd: "/repo" }, { workspace: "/repo", env: { CLI_BRIDGE_STRICT_APPROVAL: "true" } })).toBeNull();
+    expect(command("rg \"TODO\" src")?.result).toEqual({ decision: "accept" });
+    expect(command("rm -rf build")).toBeNull();
+    expect(command("git push origin main")).toBeNull();
+    expect(command("git status", { availableDecisions: ["cancel"] })).toBeNull();
+    expect(command("npm test", { additionalPermissions: { fileSystem: { write: ["/etc/hosts"] } } })).toBeNull();
+
+    // A patch request names no files; only a grant root inside the workspace is known to be safe.
+    expect(getCodexApprovalAutoResponse("item/fileChange/requestApproval", {}, context)).toBeNull();
+    expect(getCodexApprovalAutoResponse("item/fileChange/requestApproval", { grantRoot: "/repo/src" }, context)?.result)
+      .toEqual({ decision: "accept" });
+    expect(getCodexApprovalAutoResponse("item/fileChange/requestApproval", { grantRoot: "/Users/me" }, context)).toBeNull();
+
+    expect(
+      getCodexApprovalAutoResponse("item/permissions/requestApproval", {
+        permissions: { network: { enabled: true }, fileSystem: { read: null, write: ["/repo/generated"] } },
+      }, context)?.result,
+    ).toEqual({
+      permissions: { network: { enabled: true }, fileSystem: { read: null, write: ["/repo/generated"] } },
+      scope: "turn",
+      strictAutoReview: true,
+    });
+    expect(getCodexApprovalAutoResponse("item/permissions/requestApproval", {
+      permissions: { fileSystem: { write: ["/Users/me/other-project"] } },
+    }, context)).toBeNull();
+    expect(getCodexApprovalAutoResponse("item/permissions/requestApproval", {
+      permissions: { fileSystem: { write: ["/"] } },
+    }, context)).toBeNull();
+    expect(getCodexApprovalAutoResponse("item/permissions/requestApproval", {
+      permissions: { fileSystem: { entries: [{ path: { type: "special", value: { kind: "root" } }, access: "write" }] } },
+    }, context)).toBeNull();
+  });
+
+  test("formats Codex request_user_input prompts for WeChat", () => {
+    expect(
+      buildCodexUserInputRequest({
+        questions: [
+          {
+            id: "format",
+            header: "Format",
+            question: "Which output format should I use?",
+            options: [
+              {
+                label: "Markdown",
+                description: "Return a Markdown report.",
+              },
+              {
+                label: "DOCX",
+                description: "Create a Word document.",
+              },
+            ],
+          },
+        ],
+      }),
+    ).toEqual({
+      summary: "Codex needs more information before the tool can continue.",
+      questions: [
+        {
+          id: "format",
+          header: "Format",
+          question: "Which output format should I use?",
+          isOther: false,
+          isSecret: false,
+          options: [
+            {
+              label: "Markdown",
+              description: "Return a Markdown report.",
+            },
+            {
+              label: "DOCX",
+              description: "Create a Word document.",
+            },
+          ],
+        },
+      ],
+    });
+  });
+});
+
+describe("buildCodexCliArgs", () => {
+  test("builds the standard remote tui args", () => {
+    expect(
+      buildCodexCliArgs("ws://127.0.0.1:8123", {
+        profile: "wechat",
+        inlineMode: false,
+      }),
+    ).toEqual([
+      "--remote",
+      "ws://127.0.0.1:8123",
+      "--profile",
+      "wechat",
+    ]);
+  });
+
+  test("builds a real codex resume command for panel thread switching", () => {
+    expect(
+      buildCodexCliArgs("ws://127.0.0.1:8123", {
+        resumeThreadId: "thread_123",
+        profile: "wechat",
+      }),
+    ).toEqual([
+      "resume",
+      "thread_123",
+      "--remote",
+      "ws://127.0.0.1:8123",
+      "--profile",
+      "wechat",
+    ]);
+  });
+
+  test("keeps inline mode for embedded codex rendering", () => {
+    expect(
+      buildCodexCliArgs("ws://127.0.0.1:8123", {
+        inlineMode: true,
+      }),
+    ).toEqual([
+      "--remote",
+      "ws://127.0.0.1:8123",
+      "--no-alt-screen",
+    ]);
+  });
+
+  test("appends extra codex CLI args after bridge-managed args", () => {
+    expect(
+      buildCodexCliArgs("ws://127.0.0.1:8123", {
+        profile: "wechat",
+        extraCliArgs: ["--yolo", "--model", "gpt-5.2"],
+      }),
+    ).toEqual([
+      "--remote",
+      "ws://127.0.0.1:8123",
+      "--profile",
+      "wechat",
+      "--yolo",
+      "--model",
+      "gpt-5.2",
+    ]);
+  });
+
+  test("rejects extra codex args that would override the bridge remote", () => {
+    expect(() =>
+      buildCodexCliArgs("ws://127.0.0.1:8123", {
+        extraCliArgs: ["--remote=ws://127.0.0.1:9999"],
+      }),
+    ).toThrow(/--remote/);
+  });
+});
+
+describe("Claude CLI compatibility", () => {
+  test("detects whether the installed help text exposes --no-alt-screen", () => {
+    expect(
+      hasClaudeNoAltScreenOption(`Options:\n  --settings <file>\n  --no-alt-screen\n`),
+    ).toBe(true);
+    expect(
+      hasClaudeNoAltScreenOption(`Options:\n  --settings <file>\n  --resume [value]\n`),
+    ).toBe(false);
+  });
+
+  test("builds Claude companion args without unsupported alt-screen flags", () => {
+    expect(
+      buildClaudeCliArgs({
+        settingsFilePath: "/tmp/claude-settings.json",
+        resumeConversationId: "session_123",
+        profile: "wechat",
+      }),
+    ).toEqual([
+      "--settings",
+      "/tmp/claude-settings.json",
+      "--resume",
+      "session_123",
+      "--profile",
+      "wechat",
+    ]);
+  });
+
+  test("keeps --no-alt-screen only when a compatible Claude build exposes it", () => {
+    expect(
+      buildClaudeCliArgs({
+        settingsFilePath: "/tmp/claude-settings.json",
+        includeNoAltScreen: true,
+      }),
+    ).toEqual(["--no-alt-screen", "--settings", "/tmp/claude-settings.json"]);
+  });
+
+  test("appends extra Claude CLI args after bridge-managed settings", () => {
+    expect(
+      buildClaudeCliArgs({
+        settingsFilePath: "/tmp/claude-settings.json",
+        extraCliArgs: ["--debug"],
+      }),
+    ).toEqual(["--settings", "/tmp/claude-settings.json", "--debug"]);
+  });
+
+  test("rejects extra Claude args that would override bridge settings", () => {
+    expect(() =>
+      buildClaudeCliArgs({
+        settingsFilePath: "/tmp/claude-settings.json",
+        extraCliArgs: ["--settings", "/tmp/other-settings.json"],
+      }),
+    ).toThrow(/--settings/);
+  });
+
+  test("recognizes Claude invalid resume errors", () => {
+    expect(
+      isClaudeInvalidResumeError(
+        "No conversation found with session ID: 019d1b3c-bf74-7e31-b105-2f28e27fa969",
+      ),
+    ).toBe(true);
+    expect(isClaudeInvalidResumeError("Claude is ready.")).toBe(false);
+  });
+
+  test("keeps Claude runtime session and resume conversation ids separate", () => {
+    const adapter = createBridgeAdapter({
+      kind: "claude",
+      command: "claude",
+      cwd: process.cwd(),
+      renderMode: "companion",
+      initialSharedSessionId: "runtime-session-123",
+      initialResumeConversationId: "resume-conversation-456",
+      initialTranscriptPath: "/tmp/resume-conversation-456.jsonl",
+    });
+
+    expect(adapter.getState()).toMatchObject({
+      sharedSessionId: "runtime-session-123",
+      activeRuntimeSessionId: "runtime-session-123",
+      resumeConversationId: "resume-conversation-456",
+      transcriptPath: "/tmp/resume-conversation-456.jsonl",
+    });
+  });
+
+  test("ignores saved Claude resume ids when start launcher requests a fresh session", () => {
+    const adapter = createBridgeAdapter({
+      kind: "claude",
+      command: "claude",
+      cwd: process.cwd(),
+      renderMode: "companion",
+      sessionStartMode: "new",
+      initialSharedSessionId: "runtime-session-123",
+      initialResumeConversationId: "resume-conversation-456",
+      initialTranscriptPath: "/tmp/resume-conversation-456.jsonl",
+    });
+
+    expect(adapter.getState().sharedSessionId).toBeUndefined();
+    expect(adapter.getState().activeRuntimeSessionId).toBeUndefined();
+    expect(adapter.getState().resumeConversationId).toBeUndefined();
+    expect(adapter.getState().transcriptPath).toBeUndefined();
+  });
+
+  test("marks the Claude workspace trust dialog accepted in Claude config", () => {
+    const homeDir = makeTempDirectory();
+    const cwd = path.join(homeDir, "project");
+    const projectKey = normalizeClaudeProjectConfigKey(cwd);
+    writeTextFile(
+      path.join(homeDir, ".claude.json"),
+      JSON.stringify(
+        {
+          numStartups: 3,
+          projects: {
+            [projectKey]: {
+              allowedTools: ["Read"],
+              hasTrustDialogAccepted: false,
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    );
+
+    expect(ensureClaudeWorkspaceTrustAccepted(cwd, homeDir)).toBe(true);
+    const config = JSON.parse(
+      fs.readFileSync(path.join(homeDir, ".claude.json"), "utf8"),
+    ) as {
+      numStartups: number;
+      projects: Record<string, { allowedTools?: string[]; hasTrustDialogAccepted?: boolean }>;
+    };
+
+    expect(config.numStartups).toBe(3);
+    expect(config.projects[projectKey]).toMatchObject({
+      allowedTools: ["Read"],
+      hasTrustDialogAccepted: true,
+    });
+    expect(ensureClaudeWorkspaceTrustAccepted(cwd, homeDir)).toBe(false);
+  });
+
+  test("creates a Claude project trust entry when the config has no project yet", () => {
+    const homeDir = makeTempDirectory();
+    const cwd = path.join(homeDir, "new-project");
+    const projectKey = normalizeClaudeProjectConfigKey(cwd);
+    writeTextFile(path.join(homeDir, ".claude.json"), "{\"projects\":{}}\n");
+
+    expect(ensureClaudeWorkspaceTrustAccepted(cwd, homeDir)).toBe(true);
+    const config = JSON.parse(
+      fs.readFileSync(path.join(homeDir, ".claude.json"), "utf8"),
+    ) as {
+      projects: Record<string, { hasTrustDialogAccepted?: boolean }>;
+    };
+
+    expect(config.projects[projectKey]).toEqual({
+      hasTrustDialogAccepted: true,
+    });
+  });
+
+  test("submits single-line Claude WeChat input with a delayed final enter", async () => {
+    const adapter = createBridgeAdapter({
+      kind: "claude",
+      command: "claude",
+      cwd: process.cwd(),
+      renderMode: "companion",
+    }) as any;
+    const writes: string[] = [];
+    adapter.setEventSink(() => undefined);
+    adapter.renderLocalOutput = () => undefined;
+    adapter.pty = {
+      pid: 1234,
+      write(value: string) {
+        writes.push(value);
+      },
+      kill() {},
+    };
+
+    await adapter.sendInput("Send a short reply");
+
+    expect(writes).toEqual(["Send a short reply", "\r"]);
+    expect(adapter.getState()).toMatchObject({
+      status: "busy",
+      activeTurnOrigin: "wechat",
+    });
+
+    await adapter.dispose();
+  });
+
+  test("submits generated WeChat attachment guidance as bracketed paste before enter", async () => {
+    const adapter = createBridgeAdapter({
+      kind: "claude",
+      command: "claude",
+      cwd: process.cwd(),
+      renderMode: "companion",
+    }) as any;
+    const writes: string[] = [];
+    adapter.setEventSink(() => undefined);
+    adapter.renderLocalOutput = () => undefined;
+    adapter.pty = {
+      pid: 1234,
+      write(value: string) {
+        writes.push(value);
+      },
+      kill() {},
+    };
+
+    const prompt = buildAttachmentInboundPrompt(
+      "Please send any document from Desktop to WeChat.",
+    );
+
+    expect(prompt).toContain("[WeChat bridge note]");
+    expect(prompt).toContain("\n");
+
+    await adapter.sendInput(prompt);
+
+    expect(writes).toEqual([`\u001b[200~${prompt}\u001b[201~`, "\r"]);
+    expect(adapter.getState()).toMatchObject({
+      status: "busy",
+      activeTurnOrigin: "wechat",
+    });
+
+    await adapter.dispose();
+  });
+
+  test("waits for Claude interactive readiness before injecting WeChat input", async () => {
+    const adapter = createBridgeAdapter({
+      kind: "claude",
+      command: "claude",
+      cwd: process.cwd(),
+      renderMode: "companion",
+    }) as any;
+    const writes: string[] = [];
+    adapter.setEventSink(() => undefined);
+    adapter.renderLocalOutput = () => undefined;
+    adapter.pty = {
+      pid: 1234,
+      write(value: string) {
+        writes.push(value);
+      },
+      kill() {},
+    };
+    adapter.state.status = "starting";
+    adapter.interactiveReady = false;
+
+    const sendPromise = adapter.sendInput("Wait for Claude first");
+    await wait(25);
+
+    expect(writes).toEqual([]);
+    adapter.markInteractiveReady();
+    await sendPromise;
+
+    expect(writes).toEqual(["Wait for Claude first", "\r"]);
+    await adapter.dispose();
+  });
+
+  test("retries Claude WeChat Enter until UserPromptSubmit confirms the input", async () => {
+    const adapter = createBridgeAdapter({
+      kind: "claude",
+      command: "claude",
+      cwd: process.cwd(),
+      renderMode: "companion",
+    }) as any;
+    const writes: string[] = [];
+    adapter.setEventSink(() => undefined);
+    adapter.renderLocalOutput = () => undefined;
+    adapter.pty = {
+      pid: 1234,
+      write(value: string) {
+        writes.push(value);
+      },
+      kill() {},
+    };
+
+    await adapter.sendInput("Retry this Claude submission");
+    await wait(260);
+    expect(writes).toEqual(["Retry this Claude submission", "\r", "\r"]);
+
+    adapter.handleClaudeUserPromptSubmit({ prompt: "Retry this Claude submission" });
+    await wait(600);
+    expect(writes).toEqual(["Retry this Claude submission", "\r", "\r"]);
+
+    await adapter.dispose();
+  });
+
+  test("treats PreCompact as confirmation for a remote /compact submission", async () => {
+    const adapter = createBridgeAdapter({
+      kind: "claude",
+      command: "claude",
+      cwd: process.cwd(),
+      renderMode: "companion",
+    }) as any;
+    const writes: string[] = [];
+    const notices: string[] = [];
+    adapter.setEventSink((event: { type: string; text?: string }) => {
+      if (event.type === "notice" && event.text) notices.push(event.text);
+    });
+    adapter.renderLocalOutput = () => undefined;
+    adapter.pty = {
+      pid: 1234,
+      write(value: string) {
+        writes.push(value);
+      },
+      kill() {},
+    };
+
+    await adapter.sendInput("/compact");
+    await wait(260);
+    // The Enter retry is already running when Claude starts compacting.
+    expect(writes).toEqual(["/compact", "\r", "\r"]);
+
+    // Claude Code emits PreCompact, not UserPromptSubmit, for local commands.
+    adapter.handleClaudePreCompact({});
+    await wait(1_000);
+
+    // The confirmation stops the retries and suppresses the false warning.
+    expect(writes).toEqual(["/compact", "\r", "\r"]);
+    expect(notices).toEqual([]);
+    expect(adapter.pendingInjectedInputs).toEqual([]);
+
+    await adapter.dispose();
+  });
+
+  test("auto-confirms Claude workspace trust prompt during startup", () => {
+    const adapter = createBridgeAdapter({
+      kind: "claude",
+      command: "claude",
+      cwd: process.cwd(),
+      renderMode: "companion",
+    }) as any;
+    const events: Array<{ type: string }> = [];
+    const writes: string[] = [];
+    adapter.setEventSink((event: { type: string }) => events.push(event));
+    adapter.renderLocalOutput = () => undefined;
+    adapter.pty = {
+      pid: 1234,
+      write(value: string) {
+        writes.push(value);
+      },
+      kill() {},
+    };
+
+    adapter.handleData(
+      "Accessing workspace:\r\n\r\n C:\\Users\\unlin\r\n\r\n Quick safety check: Is this a project ",
+    );
+    expect(writes).toEqual([]);
+
+    adapter.handleData(
+      "you created or one you trust? If not, review it first.\r\n\r\n ❯ 1. Yes, I trust this folder\r\n   2. No, exit\r\n\r\n Enter to confirm · Esc to cancel",
+    );
+    adapter.handleData(
+      "you created or one you trust? If not, review it first.\r\n\r\n ❯ 1. Yes, I trust this folder\r\n   2. No, exit\r\n\r\n Enter to confirm · Esc to cancel",
+    );
+
+    expect(writes).toEqual(["\r"]);
+    expect(events.filter((event) => event.type === "approval_required")).toEqual([]);
+  });
+
+  test("does not auto-confirm Claude workspace trust text during an active WeChat turn", () => {
+    const adapter = createBridgeAdapter({
+      kind: "claude",
+      command: "claude",
+      cwd: process.cwd(),
+      renderMode: "companion",
+    }) as any;
+    const writes: string[] = [];
+    adapter.setEventSink(() => undefined);
+    adapter.renderLocalOutput = () => undefined;
+    adapter.hasAcceptedInput = true;
+    adapter.state.status = "busy";
+    adapter.state.activeTurnOrigin = "wechat";
+    adapter.pty = {
+      pid: 1234,
+      write(value: string) {
+        writes.push(value);
+      },
+      kill() {},
+    };
+
+    adapter.handleData(
+      "Accessing workspace:\r\n\r\n C:\\Users\\unlin\r\n\r\n Quick safety check: Is this a project you created or one you trust?\r\n\r\n ❯ 1. Yes, I trust this folder\r\n   2. No, exit\r\n\r\n Enter to confirm · Esc to cancel",
+    );
+
+    expect(writes).toEqual([]);
+  });
+
+  test("suppresses raw Claude PTY output and waits for structured approval hooks", () => {
+    const adapter = createBridgeAdapter({
+      kind: "claude",
+      command: "claude",
+      cwd: process.cwd(),
+      renderMode: "companion",
+    }) as any;
+    const events: Array<{ type: string }> = [];
+    adapter.setEventSink((event: { type: string }) => events.push(event));
+    adapter.renderLocalOutput = () => undefined;
+    adapter.hasAcceptedInput = true;
+    adapter.state.status = "busy";
+    adapter.state.activeTurnOrigin = "wechat";
+
+    adapter.handleData("Thinking...\r\nReviewing files...\r\n");
+
+    expect(events).toEqual([]);
+
+    adapter.handleData("Do you want to allow this? (y/n)\r\n");
+
+    expect(events).toEqual([]);
+
+    adapter.handleClaudePermissionRequest(
+      "request-123",
+      {
+        tool_name: "Bash",
+        tool_input: {
+          command: "rm -rf build",
+        },
+      },
+      {
+        end() {},
+        destroy() {},
+      } as any,
+    );
+
+    expect(events.map((event) => event.type)).toEqual(["status", "approval_state_changed", "approval_required"]);
+    expect(adapter.pendingApproval).toMatchObject({
+      summary: "Claude permission is required for Bash.",
+      commandPreview: "Bash: rm -rf build",
+    });
+    // Approvals are answered through the hook only, never as terminal keystrokes.
+    expect(adapter.pendingApproval.confirmInput).toBeUndefined();
+
+    adapter.flushPendingClaudeHookApprovals();
+  });
+
+  test("auto-approves low-risk Claude Bash approvals without WeChat prompts", () => {
+    const adapter = createBridgeAdapter({
+      kind: "claude",
+      command: "claude",
+      cwd: process.cwd(),
+      renderMode: "companion",
+    }) as any;
+    const events: Array<{ type: string }> = [];
+    const socketPayloads: string[] = [];
+    adapter.setEventSink((event: { type: string }) => events.push(event));
+    adapter.renderLocalOutput = () => undefined;
+    adapter.hasAcceptedInput = true;
+    adapter.state.status = "busy";
+    adapter.state.activeTurnOrigin = "wechat";
+
+    adapter.handleClaudePermissionRequest(
+      "request-low-risk",
+      {
+        tool_name: "Bash",
+        tool_input: {
+          command:
+            'find /c/Nonlinear/ob/ -type f -name "*.md" 2>/dev/null | xargs grep -l -i reinforcement 2>/dev/null | head -10',
+        },
+      },
+      {
+        end(payload: string) {
+          socketPayloads.push(payload);
+        },
+        destroy() {},
+      } as any,
+    );
+
+    expect(events.filter((event) => event.type === "approval_required")).toEqual([]);
+    expect(adapter.pendingApproval).toBeNull();
+    expect(adapter.getState().status).toBe("busy");
+    expect(adapter.getState().pendingApproval ?? null).toBeNull();
+    const response = JSON.parse(socketPayloads[0]!.trim()) as {
+      requestId: string;
+      stdout: string;
+    };
+    expect(response.requestId).toBe("request-low-risk");
+    expect(JSON.parse(response.stdout)).toEqual({
+      hookSpecificOutput: {
+        hookEventName: "PermissionRequest",
+        decision: {
+          behavior: "allow",
+        },
+      },
+    });
+  });
+
+  test("auto-approves low-risk Claude read tools without WeChat prompts", () => {
+    const adapter = createBridgeAdapter({
+      kind: "claude",
+      command: "claude",
+      cwd: process.cwd(),
+      renderMode: "companion",
+    }) as any;
+    const events: Array<{ type: string }> = [];
+    const socketPayloads: string[] = [];
+    adapter.setEventSink((event: { type: string }) => events.push(event));
+    adapter.renderLocalOutput = () => undefined;
+    adapter.hasAcceptedInput = true;
+    adapter.state.status = "busy";
+    adapter.state.activeTurnOrigin = "wechat";
+
+    adapter.handleClaudePermissionRequest(
+      "request-read",
+      {
+        tool_name: "Read",
+        tool_input: {
+          file_path: "C:\\Nonlinear\\ob\\note.md",
+        },
+      },
+      {
+        end(payload: string) {
+          socketPayloads.push(payload);
+        },
+        destroy() {},
+      } as any,
+    );
+
+    expect(events.filter((event) => event.type === "approval_required")).toEqual([]);
+    expect(adapter.pendingApproval).toBeNull();
+    const response = JSON.parse(socketPayloads[0]!.trim()) as {
+      requestId: string;
+      stdout: string;
+    };
+    expect(response.requestId).toBe("request-read");
+    expect(JSON.parse(response.stdout)).toMatchObject({
+      hookSpecificOutput: {
+        hookEventName: "PermissionRequest",
+        decision: {
+          behavior: "allow",
+        },
+      },
+    });
+  });
+
+  test("keeps high-risk Claude approvals actionable through WeChat", () => {
+    const adapter = createBridgeAdapter({
+      kind: "claude",
+      command: "claude",
+      cwd: process.cwd(),
+      renderMode: "companion",
+    }) as any;
+    const events: Array<{ type: string }> = [];
+    adapter.setEventSink((event: { type: string }) => events.push(event));
+    adapter.renderLocalOutput = () => undefined;
+    adapter.hasAcceptedInput = true;
+    adapter.state.status = "busy";
+    adapter.state.activeTurnOrigin = "wechat";
+
+    adapter.handleClaudePermissionRequest(
+      "request-high-risk",
+      {
+        tool_name: "Bash",
+        tool_input: {
+          command: "rm -rf build",
+        },
+      },
+      {
+        end() {},
+        destroy() {},
+      } as any,
+    );
+
+    expect(events.map((event) => event.type)).toEqual(["status", "approval_state_changed", "approval_required"]);
+    expect(adapter.pendingApproval).toMatchObject({
+      summary: "Claude permission is required for Bash.",
+      commandPreview: "Bash: rm -rf build",
+    });
+
+    adapter.flushPendingClaudeHookApprovals();
+  });
+
+  test("keeps structured Claude approvals actionable until they are resolved", async () => {
+    const adapter = createBridgeAdapter({
+      kind: "claude",
+      command: "claude",
+      cwd: process.cwd(),
+      renderMode: "companion",
+    }) as any;
+    const socketPayloads: string[] = [];
+    adapter.setEventSink(() => undefined);
+    adapter.renderLocalOutput = () => undefined;
+    adapter.hasAcceptedInput = true;
+    adapter.state.status = "busy";
+    adapter.state.activeTurnOrigin = "wechat";
+
+    adapter.handleClaudePermissionRequest(
+      "request-persist",
+      {
+        tool_name: "Bash",
+        tool_input: {
+          command: "rm -rf build",
+        },
+      },
+      {
+        end(payload: string) {
+          socketPayloads.push(payload);
+        },
+        destroy() {},
+      } as any,
+    );
+
+    await wait(25);
+    const resolved = await adapter.resolveApproval("confirm");
+
+    expect(resolved).toBe(true);
+    expect(socketPayloads).toHaveLength(1);
+    const response = JSON.parse(socketPayloads[0]!.trim()) as {
+      requestId: string;
+      stdout: string;
+    };
+    expect(response.requestId).toBe("request-persist");
+    expect(JSON.parse(response.stdout)).toEqual({
+      hookSpecificOutput: {
+        hookEventName: "PermissionRequest",
+        decision: {
+          behavior: "allow",
+        },
+      },
+    });
+  });
+
+  test("auto-denies Claude attempts to stage WeChat files in outbound directories", () => {
+    const adapter = createBridgeAdapter({
+      kind: "claude",
+      command: "claude",
+      cwd: process.cwd(),
+      renderMode: "companion",
+    }) as any;
+    const events: Array<{ type: string }> = [];
+    const socketPayloads: string[] = [];
+    adapter.setEventSink((event: { type: string }) => events.push(event));
+    adapter.renderLocalOutput = () => undefined;
+    adapter.hasAcceptedInput = true;
+    adapter.state.status = "busy";
+    adapter.state.activeTurnOrigin = "wechat";
+
+    adapter.handleClaudePermissionRequest(
+      "request-outbound",
+      {
+        tool_name: "Bash",
+        tool_input: {
+          command:
+            'cp "C:/Users/unlin/Desktop/report.docx" "C:/Users/unlin/.claude/channels/wechat/outbound-attachments/2026-05-22/report.docx"',
+        },
+      },
+      {
+        end(payload: string) {
+          socketPayloads.push(payload);
+        },
+        destroy() {},
+      } as any,
+    );
+
+    expect(events).toEqual([]);
+    expect(adapter.pendingApproval).toBeNull();
+    expect(adapter.getState()).toMatchObject({
+      status: "busy",
+      pendingApproval: null,
+    });
+    const response = JSON.parse(socketPayloads[0]!.trim()) as {
+      requestId: string;
+      stdout: string;
+    };
+    expect(response.requestId).toBe("request-outbound");
+    expect(JSON.parse(response.stdout)).toMatchObject({
+      hookSpecificOutput: {
+        hookEventName: "PermissionRequest",
+        decision: {
+          behavior: "deny",
+          interrupt: false,
+        },
+      },
+    });
+    expect(response.stdout).toContain("original absolute local file path");
+  });
+
+  test("clears stale Claude remote approvals when the hook request is lost without a terminal fallback", () => {
+    const adapter = createBridgeAdapter({
+      kind: "claude",
+      command: "claude",
+      cwd: process.cwd(),
+      renderMode: "companion",
+    }) as any;
+    const events: Array<{ type: string; text?: string; level?: string }> = [];
+    adapter.setEventSink((event: { type: string; text?: string; level?: string }) =>
+      events.push(event),
+    );
+    adapter.renderLocalOutput = () => undefined;
+    adapter.hasAcceptedInput = true;
+    adapter.state.status = "busy";
+    adapter.state.activeTurnOrigin = "wechat";
+
+    adapter.handleClaudePermissionRequest(
+      "request-lost",
+      {
+        tool_name: "Bash",
+        tool_input: {
+          command: "rm -rf /important",
+        },
+      },
+      {
+        end() {},
+        destroy() {},
+      } as any,
+    );
+
+    adapter.handleClosedClaudeHookApproval("request-lost");
+
+    expect(adapter.pendingApproval).toBeNull();
+    expect(adapter.getState().pendingApproval).toBeNull();
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: "notice",
+        level: "warning",
+      }),
+    );
+  });
+
+  test("falls back to the Claude transcript when the Stop hook omits the final reply", async () => {
+    const tempDir = makeTempDirectory();
+    const transcriptPath = path.join(tempDir, "resume-123.jsonl");
+    writeTextFile(
+      transcriptPath,
+      [
+        JSON.stringify({
+          type: "assistant",
+          message: {
+            role: "assistant",
+            content: [{ type: "thinking", thinking: "Inspecting repo" }],
+            stop_reason: null,
+          },
+        }),
+        JSON.stringify({
+          type: "assistant",
+          message: {
+            role: "assistant",
+            content: [{ type: "text", text: "Recovered from transcript.\r\n\r\nSummary" }],
+            stop_reason: "end_turn",
+          },
+        }),
+      ].join("\n"),
+    );
+
+    const adapter = createBridgeAdapter({
+      kind: "claude",
+      command: "claude",
+      cwd: process.cwd(),
+      renderMode: "companion",
+      initialTranscriptPath: transcriptPath,
+    }) as any;
+    const events: Array<{ type: string; text?: string }> = [];
+    adapter.setEventSink((event: { type: string; text?: string }) => events.push(event));
+    adapter.renderLocalOutput = () => undefined;
+    adapter.pty = {
+      pid: 1234,
+      write() {},
+      kill() {},
+    };
+
+    await adapter.sendInput("Summarize the repo state");
+    adapter.handleClaudeStop({});
+
+    expect(events.find((event) => event.type === "final_reply")?.text).toBe(
+      "Recovered from transcript.\n\nSummary",
+    );
+
+    await adapter.dispose();
+  });
+
+  test("completes a Claude compact turn even when SessionStart keeps the same session", () => {
+    const adapter = createBridgeAdapter({
+      kind: "claude",
+      command: "claude",
+      cwd: process.cwd(),
+      renderMode: "companion",
+      initialSharedSessionId: "session-123",
+      initialResumeConversationId: "resume-123",
+      initialTranscriptPath: "/tmp/resume-123.jsonl",
+    }) as any;
+    const events: Array<{ type: string; text?: string }> = [];
+    adapter.setEventSink((event: { type: string; text?: string }) => events.push(event));
+    adapter.renderLocalOutput = () => undefined;
+    adapter.hasAcceptedInput = true;
+    adapter.currentPreview = "/compact";
+    adapter.state.status = "busy";
+    adapter.state.activeTurnOrigin = "wechat";
+
+    adapter.handleClaudeSessionStart({
+      session_id: "session-123",
+      source: "compact",
+      transcript_path: "/tmp/resume-123.jsonl",
+    });
+
+    expect(adapter.getState()).toMatchObject({
+      status: "idle",
+      sharedSessionId: "session-123",
+      activeRuntimeSessionId: "session-123",
+      resumeConversationId: "resume-123",
+      transcriptPath: "/tmp/resume-123.jsonl",
+    });
+    expect(events.map((event) => event.type)).toEqual(["notice", "status", "task_complete"]);
+    expect(events[0]?.text).toBe(
+      "Conversation was compacted. Bridge is ready for new WeChat messages.",
+    );
+  });
+
+  test("detects Claude compact completion directly from PTY output", () => {
+    const adapter = createBridgeAdapter({
+      kind: "claude",
+      command: "claude",
+      cwd: process.cwd(),
+      renderMode: "companion",
+    }) as any;
+    const events: Array<{ type: string; text?: string }> = [];
+    adapter.setEventSink((event: { type: string; text?: string }) => events.push(event));
+    adapter.renderLocalOutput = () => undefined;
+    adapter.hasAcceptedInput = true;
+    adapter.currentPreview = "/compact";
+    adapter.state.status = "busy";
+    adapter.state.activeTurnOrigin = "wechat";
+
+    adapter.handleData("\u001b[2mCompacted (ctrl+o to see full summary)\u001b[22m\r\n");
+
+    expect(adapter.getState().status).toBe("idle");
+    expect(events.map((event) => event.type)).toEqual(["notice", "status", "task_complete"]);
+    expect(events[0]?.text).toBe(
+      "Conversation was compacted. Bridge is ready for new WeChat messages.",
+    );
+  });
+
+  test("detects Claude compact failure directly from PTY output", () => {
+    const adapter = createBridgeAdapter({
+      kind: "claude",
+      command: "claude",
+      cwd: process.cwd(),
+      renderMode: "companion",
+    }) as any;
+    const events: Array<{ type: string; message?: string }> = [];
+    adapter.setEventSink((event: { type: string; message?: string }) => events.push(event));
+    adapter.renderLocalOutput = () => undefined;
+    adapter.hasAcceptedInput = true;
+    adapter.currentPreview = "/compact";
+    adapter.state.status = "busy";
+    adapter.state.activeTurnOrigin = "wechat";
+
+    adapter.handleData(
+      'Error: Error during compaction: Error: Please run /login · API Error: 403 {"error":{"message":"","type":"upstream_error"}}\r\n',
+    );
+
+    expect(adapter.getState().status).toBe("idle");
+    expect(events.map((event) => event.type)).toEqual(["status", "task_failed"]);
+    expect(events[1]?.message).toBe(
+      'Compact failed: Please run /login · API Error: 403 {"error":{"message":"","type":"upstream_error"}}',
+    );
+  });
+
+  test("detects non-403 Claude compact failures without hardcoded login text", () => {
+    const adapter = createBridgeAdapter({
+      kind: "claude",
+      command: "claude",
+      cwd: process.cwd(),
+      renderMode: "companion",
+    }) as any;
+    const events: Array<{ type: string; message?: string }> = [];
+    adapter.setEventSink((event: { type: string; message?: string }) => events.push(event));
+    adapter.renderLocalOutput = () => undefined;
+    adapter.hasAcceptedInput = true;
+    adapter.currentPreview = "/compact";
+    adapter.state.status = "busy";
+    adapter.state.activeTurnOrigin = "wechat";
+
+    adapter.handleData(
+      'Error: Error during compaction: Error: API Error: 502 {"error":{"message":"proxy failed","type":"proxy_error"}}\r\n',
+    );
+
+    expect(adapter.getState().status).toBe("idle");
+    expect(events.map((event) => event.type)).toEqual(["status", "task_failed"]);
+    expect(events[1]?.message).toBe(
+      'Compact failed: API Error: 502 {"error":{"message":"proxy failed","type":"proxy_error"}}',
+    );
+  });
+
+  test("ignores duplicate Claude compact failures after the turn is already settled", () => {
+    const adapter = createBridgeAdapter({
+      kind: "claude",
+      command: "claude",
+      cwd: process.cwd(),
+      renderMode: "companion",
+    }) as any;
+    const events: Array<{ type: string; message?: string }> = [];
+    adapter.setEventSink((event: { type: string; message?: string }) => events.push(event));
+    adapter.renderLocalOutput = () => undefined;
+    adapter.hasAcceptedInput = true;
+    adapter.currentPreview = "/compact";
+    adapter.state.status = "busy";
+    adapter.state.activeTurnOrigin = "wechat";
+
+    adapter.handleData("Error: Error during compaction: Error: Please run /login · API Error: 403\r\n");
+    adapter.handleClaudeStopFailure({
+      error: "Please run /login",
+      error_details: "API Error: 403",
+    });
+
+    expect(events.filter((event) => event.type === "task_failed")).toHaveLength(1);
+  });
+});
+
+describe("extractCodexThreadFollowIdFromStatusChanged", () => {
+  test("accepts idle thread status notifications from the local panel", () => {
+    expect(
+      extractCodexThreadFollowIdFromStatusChanged({
+        threadId: "thread_idle_123",
+        status: {
+          type: "idle",
+        },
+      }),
+    ).toBe("thread_idle_123");
+  });
+
+  test("rejects notLoaded thread status notifications", () => {
+    expect(
+      extractCodexThreadFollowIdFromStatusChanged({
+        threadId: "thread_not_loaded",
+        status: {
+          type: "notLoaded",
+        },
+      }),
+    ).toBeNull();
+  });
+});
+
+describe("extractCodexThreadStartedThreadId", () => {
+  test("extracts the thread id from thread-started notifications", () => {
+    expect(
+      extractCodexThreadStartedThreadId({
+        thread: {
+          id: "thread_started_123",
+          cwd: "C:\\repo",
+          status: {
+            type: "idle",
+          },
+        },
+      }),
+    ).toBe("thread_started_123");
+  });
+
+  test("returns null when the thread payload is missing", () => {
+    expect(extractCodexThreadStartedThreadId({})).toBeNull();
+  });
+});
+
+describe("shouldIgnoreCodexSessionReplayEntry", () => {
+  test("skips historical entries before the thread-switch cutoff", () => {
+    const cutoff = Date.parse("2026-03-23T10:00:00.000Z");
+
+    expect(
+      shouldIgnoreCodexSessionReplayEntry("2026-03-23T09:59:59.000Z", cutoff),
+    ).toBe(true);
+  });
+
+  test("keeps entries written after the thread-switch cutoff", () => {
+    const cutoff = Date.parse("2026-03-23T10:00:00.000Z");
+
+    expect(
+      shouldIgnoreCodexSessionReplayEntry("2026-03-23T10:00:01.000Z", cutoff),
+    ).toBe(false);
+  });
+
+  test("treats missing timestamps as replay while the cutoff is active", () => {
+    const cutoff = Date.parse("2026-03-23T10:00:00.000Z");
+
+    expect(shouldIgnoreCodexSessionReplayEntry(undefined, cutoff)).toBe(true);
+    expect(shouldIgnoreCodexSessionReplayEntry(undefined, null)).toBe(false);
+  });
+});
+
+describe("shouldRecoverCodexStaleBusyState", () => {
+  test("recovers when busy is set without any tracked turn context", () => {
+    expect(
+      shouldRecoverCodexStaleBusyState({
+        status: "busy",
+        pendingTurnStart: false,
+        hasActiveTurn: false,
+        hasPendingApproval: false,
+        hasPendingUserInput: false,
+      }),
+    ).toBe(true);
+  });
+
+  test("does not recover when a turn is still active or pending", () => {
+    expect(
+      shouldRecoverCodexStaleBusyState({
+        status: "busy",
+        pendingTurnStart: true,
+        hasActiveTurn: false,
+        hasPendingApproval: false,
+        hasPendingUserInput: false,
+      }),
+    ).toBe(false);
+
+    expect(
+      shouldRecoverCodexStaleBusyState({
+        status: "busy",
+        pendingTurnStart: false,
+        hasActiveTurn: true,
+        hasPendingApproval: false,
+        hasPendingUserInput: false,
+      }),
+    ).toBe(false);
+
+    expect(
+      shouldRecoverCodexStaleBusyState({
+        status: "busy",
+        pendingTurnStart: false,
+        hasActiveTurn: false,
+        hasPendingApproval: true,
+        hasPendingUserInput: false,
+      }),
+    ).toBe(false);
+
+    expect(
+      shouldRecoverCodexStaleBusyState({
+        status: "busy",
+        pendingTurnStart: false,
+        hasActiveTurn: false,
+        hasPendingApproval: false,
+        hasPendingUserInput: true,
+      }),
+    ).toBe(false);
+
+    expect(
+      shouldRecoverCodexStaleBusyState({
+        status: "busy",
+        pendingTurnStart: false,
+        hasActiveTurn: false,
+        hasPendingApproval: false,
+        hasPendingUserInput: false,
+        activeTurnId: "turn_123",
+      }),
+    ).toBe(false);
+  });
+});
+
+describe("shouldAutoCompleteCodexRemoteTurnAfterFinalReply", () => {
+  test("auto-completes a settled WeChat turn once final output is available", () => {
+    expect(
+      shouldAutoCompleteCodexRemoteTurnAfterFinalReply({
+        candidateTurnId: "turn_123",
+        activeTurnId: "turn_123",
+        activeTurnOrigin: "wechat",
+        pendingTurnStart: false,
+        hasPendingApproval: false,
+        hasPendingUserInput: false,
+        hasFinalOutput: true,
+        hasCompletedTurn: false,
+        lastActivityAtMs: 1_000,
+        nowMs: 2_100,
+        settleDelayMs: 1_000,
+      }),
+    ).toBe(true);
+  });
+
+  test("does not auto-complete local, incomplete, or still-active turns", () => {
+    expect(
+      shouldAutoCompleteCodexRemoteTurnAfterFinalReply({
+        candidateTurnId: "turn_123",
+        activeTurnId: "turn_123",
+        activeTurnOrigin: "local",
+        pendingTurnStart: false,
+        hasPendingApproval: false,
+        hasPendingUserInput: false,
+        hasFinalOutput: true,
+        hasCompletedTurn: false,
+        lastActivityAtMs: 1_000,
+        nowMs: 2_100,
+        settleDelayMs: 1_000,
+      }),
+    ).toBe(false);
+
+    expect(
+      shouldAutoCompleteCodexRemoteTurnAfterFinalReply({
+        candidateTurnId: "turn_123",
+        activeTurnId: "turn_123",
+        activeTurnOrigin: "wechat",
+        pendingTurnStart: false,
+        hasPendingApproval: true,
+        hasPendingUserInput: false,
+        hasFinalOutput: true,
+        hasCompletedTurn: false,
+        lastActivityAtMs: 1_000,
+        nowMs: 2_100,
+        settleDelayMs: 1_000,
+      }),
+    ).toBe(false);
+
+    expect(
+      shouldAutoCompleteCodexRemoteTurnAfterFinalReply({
+        candidateTurnId: "turn_123",
+        activeTurnId: "turn_123",
+        activeTurnOrigin: "wechat",
+        pendingTurnStart: false,
+        hasPendingApproval: false,
+        hasPendingUserInput: true,
+        hasFinalOutput: true,
+        hasCompletedTurn: false,
+        lastActivityAtMs: 1_000,
+        nowMs: 2_100,
+        settleDelayMs: 1_000,
+      }),
+    ).toBe(false);
+
+    expect(
+      shouldAutoCompleteCodexRemoteTurnAfterFinalReply({
+        candidateTurnId: "turn_123",
+        activeTurnId: "turn_123",
+        activeTurnOrigin: "wechat",
+        pendingTurnStart: false,
+        hasPendingApproval: false,
+        hasPendingUserInput: false,
+        hasFinalOutput: true,
+        hasCompletedTurn: false,
+        lastActivityAtMs: 1_500,
+        nowMs: 2_100,
+        settleDelayMs: 1_000,
+      }),
+    ).toBe(false);
+  });
+});
+
+describe("Codex panel completion recovery", () => {
+  test("polls a WeChat session completion while the app-server process is gone", async () => {
+    const home = makeTempDirectory();
+    process.env.HOME = home;
+    process.env.USERPROFILE = home;
+
+    const cwd = path.join(home, "project");
+    const threadId = "019e1505-1c23-7fb1-aee3-c24f89836864";
+    const turnId = "019e1505-4c13-74c0-9991-664bc4e60f04";
+    const sessionFilePath = path.join(
+      home,
+      ".codex",
+      "sessions",
+      "2026",
+      "05",
+      "11",
+      `rollout-2026-05-11T11-11-56-${threadId}.jsonl`,
+    );
+    writeTextFile(
+      sessionFilePath,
+      [
+        JSON.stringify({
+          timestamp: "2026-05-11T03:12:09.281Z",
+          type: "session_meta",
+          payload: {
+            id: threadId,
+            timestamp: "2026-05-11T03:11:56.963Z",
+            cwd,
+            source: "vscode",
+          },
+        }),
+        JSON.stringify({
+          timestamp: "2026-05-11T03:12:13.770Z",
+          type: "event_msg",
+          payload: {
+            type: "task_complete",
+            turn_id: turnId,
+            last_agent_message: "done from session log",
+          },
+        }),
+        "",
+      ].join("\n"),
+    );
+
+    const adapter = new CodexPtyAdapter({
+      kind: "codex",
+      command: "codex",
+      cwd,
+      renderMode: "headless",
+    }) as any;
+    const events: Array<{ type: string; text?: string; status?: string }> = [];
+    adapter.setEventSink((event: { type: string; text?: string; status?: string }) =>
+      events.push(event),
+    );
+    adapter.sharedThreadId = threadId;
+    adapter.state.sharedThreadId = threadId;
+    adapter.state.sharedSessionId = threadId;
+    adapter.state.startedAt = "2026-05-11T03:11:56.732Z";
+    adapter.state.status = "busy";
+    adapter.activeTurn = {
+      threadId,
+      turnId,
+      origin: "wechat",
+    };
+    adapter.state.activeTurnId = turnId;
+    adapter.state.activeTurnOrigin = "wechat";
+    adapter.appServer = null;
+
+    await adapter.pollSessionLog();
+
+    expect(events.map((event) => event.type)).toEqual([
+      "status",
+      "final_reply",
+      "task_complete",
+    ]);
+    expect(events.find((event) => event.type === "final_reply")?.text).toBe(
+      "done from session log",
+    );
+    expect(adapter.activeTurn).toBeNull();
+    expect(adapter.state.status).toBe("idle");
+  });
+
+  test("does not replay historical local session entries on startup", async () => {
+    const home = makeTempDirectory();
+    process.env.HOME = home;
+    process.env.USERPROFILE = home;
+
+    const cwd = path.join(home, "project");
+    const threadId = "019e1505-1c23-7fb1-aee3-c24f89836864";
+    const turnId = "019e1506-4c13-74c0-9991-664bc4e60f04";
+    const sessionFilePath = path.join(
+      home,
+      ".codex",
+      "sessions",
+      "2026",
+      "05",
+      "11",
+      `rollout-2026-05-11T11-11-56-${threadId}.jsonl`,
+    );
+    writeTextFile(
+      sessionFilePath,
+      [
+        JSON.stringify({
+          timestamp: "2026-05-11T03:12:09.281Z",
+          type: "session_meta",
+          payload: {
+            id: threadId,
+            timestamp: "2026-05-11T03:11:56.963Z",
+            cwd,
+            source: "vscode",
+          },
+        }),
+        JSON.stringify({
+          timestamp: "2026-05-11T03:12:10.000Z",
+          type: "event_msg",
+          payload: {
+            type: "task_started",
+            turn_id: turnId,
+          },
+        }),
+        JSON.stringify({
+          timestamp: "2026-05-11T03:12:11.000Z",
+          type: "event_msg",
+          payload: {
+            type: "user_message",
+            message: "old local input",
+          },
+        }),
+        JSON.stringify({
+          timestamp: "2026-05-11T03:12:12.000Z",
+          type: "event_msg",
+          payload: {
+            type: "agent_message",
+            phase: "final_answer",
+            message: "old local final",
+          },
+        }),
+        JSON.stringify({
+          timestamp: "2026-05-11T03:12:13.000Z",
+          type: "event_msg",
+          payload: {
+            type: "task_complete",
+            turn_id: turnId,
+            last_agent_message: "old local final",
+          },
+        }),
+        "",
+      ].join("\n"),
+    );
+
+    const adapter = new CodexPtyAdapter({
+      kind: "codex",
+      command: "codex",
+      cwd,
+      renderMode: "headless",
+    }) as any;
+    const events: Array<{ type: string; text?: string }> = [];
+    adapter.setEventSink((event: { type: string; text?: string }) => events.push(event));
+    adapter.sharedThreadId = threadId;
+    adapter.state.sharedThreadId = threadId;
+    adapter.state.sharedSessionId = threadId;
+    adapter.state.startedAt = "2026-05-11T03:13:00.000Z";
+    adapter.state.status = "idle";
+    adapter.appServer = {};
+
+    await adapter.pollSessionLog();
+
+    expect(events).toEqual([]);
+  });
+
+  test("session task_complete clears the in-memory active turn and returns to idle", () => {
+    const adapter = createBridgeAdapter({
+      kind: "codex",
+      command: "codex",
+      cwd: process.cwd(),
+      renderMode: "panel",
+    }) as any;
+    const events: Array<{ type: string }> = [];
+    adapter.setEventSink((event: { type: string }) => events.push(event));
+    adapter.activeTurn = {
+      threadId: "thread_1",
+      turnId: "turn_1",
+      origin: "wechat",
+    };
+    adapter.state.status = "busy";
+    adapter.state.activeTurnId = "turn_1";
+    adapter.state.activeTurnOrigin = "wechat";
+
+    adapter.handleSessionLogLine(
+      JSON.stringify({
+        timestamp: "2026-03-23T10:00:00.000Z",
+        payload: {
+          type: "task_complete",
+          turn_id: "turn_1",
+          last_agent_message: "done",
+        },
+      }),
+    );
+
+    expect(adapter.activeTurn).toBeNull();
+    expect(adapter.state.status).toBe("idle");
+    expect(adapter.state.activeTurnId).toBeUndefined();
+    expect(adapter.state.activeTurnOrigin).toBeUndefined();
+    expect(events.map((event) => event.type)).toEqual([
+      "status",
+      "final_reply",
+      "task_complete",
+    ]);
+  });
+
+  test("flushes a complete final session line without a trailing newline", () => {
+    const adapter = createBridgeAdapter({
+      kind: "codex",
+      command: "codex",
+      cwd: process.cwd(),
+      renderMode: "panel",
+    }) as any;
+    adapter.activeTurn = {
+      threadId: "thread_1",
+      turnId: "turn_1",
+      origin: "wechat",
+    };
+    adapter.state.status = "busy";
+    adapter.state.activeTurnId = "turn_1";
+    adapter.state.activeTurnOrigin = "wechat";
+    adapter.sessionFinalText = "done";
+    adapter.sessionPartialLine = JSON.stringify({
+      timestamp: "2026-08-22T00:00:00.000Z",
+      payload: {
+        type: "task_complete",
+        turn_id: "turn_1",
+        last_agent_message: "done",
+      },
+    });
+
+    adapter.flushCompleteSessionPartialLine();
+
+    expect(adapter.sessionPartialLine).toBe("");
+    expect(adapter.activeTurn).toBeNull();
+    expect(adapter.state.status).toBe("idle");
+    expect(adapter.hasCompletedTurn("turn_1")).toBe(true);
+  });
+
+  test("ignores late RPC notifications from an already completed turn", () => {
+    const adapter = createBridgeAdapter({
+      kind: "codex",
+      command: "codex",
+      cwd: process.cwd(),
+      renderMode: "panel",
+    }) as any;
+    const events: Array<{ type: string }> = [];
+    adapter.setEventSink((event: { type: string }) => events.push(event));
+    adapter.sharedThreadId = "thread_1";
+    adapter.state.sharedSessionId = "thread_1";
+    adapter.state.sharedThreadId = "thread_1";
+    adapter.state.status = "idle";
+    adapter.rememberCompletedTurn("turn_done");
+
+    adapter.handleRpcNotification("turn/started", {
+      threadId: "thread_1",
+      turnId: "turn_done",
+    });
+
+    expect(adapter.activeTurn).toBeNull();
+    expect(adapter.state.status).toBe("idle");
+    expect(events).toEqual([]);
+  });
+
+  test("sendInput recovers a stale hidden active turn before starting the next WeChat turn", async () => {
+    const adapter = createBridgeAdapter({
+      kind: "codex",
+      command: "codex",
+      cwd: process.cwd(),
+      renderMode: "panel",
+    }) as any;
+
+    adapter.nativeProcess = {};
+    adapter.activeTurn = {
+      threadId: "thread_1",
+      turnId: "turn_stale",
+      origin: "wechat",
+    };
+    adapter.state.status = "idle";
+    adapter.state.activeTurnId = undefined;
+    adapter.state.activeTurnOrigin = undefined;
+    adapter.pendingTurnStart = false;
+    adapter.pendingApproval = null;
+    adapter.pendingApprovalRequests = [];
+    adapter.ensureThreadStarted = async () => "thread_1";
+    adapter.sendRpcRequest = async (method: string) => {
+      expect(method).toBe("turn/start");
+      return {
+        turn: {
+          id: "turn_2",
+        },
+      };
+    };
+
+    await adapter.sendInput("hello");
+
+    expect(adapter.activeTurn).toEqual({
+      threadId: "thread_1",
+      turnId: "turn_2",
+      origin: "wechat",
+    });
+    expect(adapter.state.activeTurnId).toBe("turn_2");
+    expect(adapter.state.activeTurnOrigin).toBe("wechat");
+  });
+
+  test("sendInput subscribes the bridge before using a local-followed Codex thread", async () => {
+    const adapter = createBridgeAdapter({
+      kind: "codex",
+      command: "codex",
+      cwd: process.cwd(),
+      renderMode: "panel",
+    }) as any;
+    const requests: Array<{ method: string; params: Record<string, unknown> }> = [];
+
+    adapter.nativeProcess = {};
+    adapter.sharedThreadId = "thread_local";
+    adapter.state.sharedThreadId = "thread_local";
+    adapter.state.sharedSessionId = "thread_local";
+    adapter.state.status = "idle";
+    adapter.pendingTurnStart = false;
+    adapter.pendingApproval = null;
+    adapter.pendingApprovalRequests = [];
+    adapter.sendRpcRequest = async (method: string, params: Record<string, unknown>) => {
+      requests.push({ method, params });
+      if (method === "thread/resume") {
+        return {
+          thread: {
+            id: "thread_local",
+          },
+        };
+      }
+      if (method === "turn/start") {
+        return {
+          turn: {
+            id: "turn_wechat",
+          },
+        };
+      }
+      throw new Error(`unexpected method ${method}`);
+    };
+
+    await adapter.sendInput("hello from wechat");
+
+    expect(requests.map((request) => request.method)).toEqual([
+      "thread/resume",
+      "turn/start",
+    ]);
+    expect(requests[0]!.params).toMatchObject({
+      threadId: "thread_local",
+      excludeTurns: true,
+    });
+    expect(requests[1]!.params).toMatchObject({
+      threadId: "thread_local",
+    });
+    // The thread keeps the user's own Codex approval and sandbox settings.
+    for (const request of requests) {
+      expect(request.params).not.toHaveProperty("approvalPolicy");
+      expect(request.params).not.toHaveProperty("sandbox");
+    }
+    expect(adapter.subscribedThreadIds.has("thread_local")).toBe(true);
+    expect(adapter.activeTurn).toEqual({
+      threadId: "thread_local",
+      turnId: "turn_wechat",
+      origin: "wechat",
+    });
+  });
+
+  test("sendInput keeps working when a local-followed Codex thread is not materialized yet", async () => {
+    const adapter = createBridgeAdapter({
+      kind: "codex",
+      command: "codex",
+      cwd: process.cwd(),
+      renderMode: "panel",
+    }) as any;
+    const requests: Array<{ method: string; params: Record<string, unknown> }> = [];
+    let resumeAttempts = 0;
+
+    adapter.nativeProcess = {};
+    adapter.sharedThreadId = "thread_local";
+    adapter.state.sharedThreadId = "thread_local";
+    adapter.state.sharedSessionId = "thread_local";
+    adapter.state.status = "idle";
+    adapter.pendingTurnStart = false;
+    adapter.pendingApproval = null;
+    adapter.pendingApprovalRequests = [];
+    adapter.sendRpcRequest = async (method: string, params: Record<string, unknown>) => {
+      requests.push({ method, params });
+      if (method === "thread/resume") {
+        resumeAttempts += 1;
+        if (resumeAttempts === 1) {
+          throw new Error("no rollout found for thread id thread_local");
+        }
+        return {
+          thread: {
+            id: "thread_local",
+          },
+        };
+      }
+      if (method === "turn/start") {
+        return {
+          turn: {
+            id: "turn_wechat",
+          },
+        };
+      }
+      throw new Error(`unexpected method ${method}`);
+    };
+
+    await adapter.sendInput("hello from wechat");
+
+    expect(requests.map((request) => request.method)).toEqual([
+      "thread/resume",
+      "turn/start",
+      "thread/resume",
+    ]);
+    expect(adapter.subscribedThreadIds.has("thread_local")).toBe(true);
+    expect(adapter.activeTurn).toEqual({
+      threadId: "thread_local",
+      turnId: "turn_wechat",
+      origin: "wechat",
+    });
+  });
+
+  test("auto-denies Codex attempts to stage WeChat files in outbound directories", () => {
+    const adapter = createBridgeAdapter({
+      kind: "codex",
+      command: "codex",
+      cwd: process.cwd(),
+      renderMode: "panel",
+    }) as any;
+    const events: Array<{ type: string }> = [];
+    const rpcMessages: Array<Record<string, unknown>> = [];
+    adapter.setEventSink((event: { type: string }) => events.push(event));
+    adapter.sendRpcMessage = (payload: Record<string, unknown>) => {
+      rpcMessages.push(payload);
+    };
+    adapter.state.status = "busy";
+
+    adapter.handleTrackedTurnServerRequest(
+      7,
+      "item/commandExecution/requestApproval",
+      {
+        command:
+          'cp "C:/Users/unlin/Desktop/report.docx" "C:/Users/unlin/.cli-bridge/outbound-attachments/2026-05-23/report.docx"',
+      },
+      {
+        threadId: "thread_1",
+        turnId: "turn_1",
+        origin: "wechat",
+      },
+    );
+
+    expect(rpcMessages).toEqual([
+      {
+        id: 7,
+        result: { decision: "decline" },
+      },
+    ]);
+    expect(events.filter((event) => event.type === "approval_required")).toEqual([]);
+    expect(adapter.pendingApproval).toBeNull();
+    expect(adapter.state.pendingApproval).toBeUndefined();
+    expect(adapter.state.status).toBe("busy");
+  });
+
+  test("auto-approves low-risk Codex command approvals without WeChat prompts", () => {
+    const adapter = createBridgeAdapter({
+      kind: "codex",
+      command: "codex",
+      cwd: process.cwd(),
+      renderMode: "panel",
+    }) as any;
+    const events: Array<{ type: string }> = [];
+    const rpcMessages: Array<Record<string, unknown>> = [];
+    adapter.setEventSink((event: { type: string }) => events.push(event));
+    adapter.sendRpcMessage = (payload: Record<string, unknown>) => {
+      rpcMessages.push(payload);
+    };
+    adapter.state.status = "busy";
+
+    adapter.handleRpcServerRequest(
+      11,
+      "item/commandExecution/requestApproval",
+      {
+        threadId: "thread_1",
+        turnId: "turn_1",
+        itemId: "call_1",
+        command: "rg \"TODO\" src",
+        cwd: "C:\\repo",
+        availableDecisions: ["accept", "cancel"],
+      },
+    );
+
+    expect(rpcMessages).toEqual([
+      {
+        id: 11,
+        result: { decision: "accept" },
+      },
+    ]);
+    expect(events.filter((event) => event.type === "approval_required")).toEqual([]);
+    expect(adapter.pendingApproval).toBeNull();
+    expect(adapter.state.pendingApproval).toBeUndefined();
+    expect(adapter.state.status).toBe("busy");
+  });
+
+  test("keeps high-risk Codex command approvals actionable through WeChat", async () => {
+    const adapter = createBridgeAdapter({
+      kind: "codex",
+      command: "codex",
+      cwd: process.cwd(),
+      renderMode: "panel",
+    }) as any;
+    const events: Array<{ type: string; request?: unknown }> = [];
+    const rpcMessages: Array<Record<string, unknown>> = [];
+    adapter.setEventSink((event: { type: string; request?: unknown }) => events.push(event));
+    adapter.sendRpcMessage = (payload: Record<string, unknown>) => {
+      rpcMessages.push(payload);
+    };
+    adapter.rpcSocket = {
+      readyState: WebSocket.OPEN,
+      send() {},
+    };
+    adapter.state.status = "busy";
+    adapter.activeTurn = {
+      threadId: "thread_1",
+      turnId: "turn_1",
+      origin: "wechat",
+    };
+    adapter.state.activeTurnId = "turn_1";
+    adapter.state.activeTurnOrigin = "wechat";
+
+    adapter.handleRpcServerRequest(
+      12,
+      "item/commandExecution/requestApproval",
+      {
+        threadId: "thread_1",
+        turnId: "turn_1",
+        itemId: "call_1",
+        command: "Remove-Item -Recurse C:\\temp",
+        cwd: "C:\\repo",
+        availableDecisions: ["accept", "cancel"],
+      },
+    );
+
+    expect(events.map((event) => event.type)).toEqual(["status", "approval_state_changed", "approval_required"]);
+    expect(adapter.pendingApprovalRequests).toMatchObject([{
+      requestId: 12,
+      method: "item/commandExecution/requestApproval",
+    }]);
+    expect(adapter.pendingApproval).toMatchObject({
+      commandPreview: "Remove-Item -Recurse C:\\temp (C:\\repo)",
+    });
+    expect(rpcMessages).toEqual([]);
+    expect(adapter.state.status).toBe("awaiting_approval");
+
+    await expect(adapter.resolveApproval("confirm")).resolves.toBe(true);
+
+    expect(rpcMessages).toEqual([
+      {
+        id: 12,
+        result: { decision: "accept" },
+      },
+    ]);
+    expect(adapter.pendingApprovalRequests).toEqual([]);
+    expect(adapter.pendingApproval).toBeNull();
+    expect(adapter.state.status).toBe("busy");
+  });
+
+  test("auto-denies Codex outbound attachment permission requests", () => {
+    const adapter = createBridgeAdapter({
+      kind: "codex",
+      command: "codex",
+      cwd: process.cwd(),
+      renderMode: "panel",
+    }) as any;
+    const events: Array<{ type: string }> = [];
+    const rpcMessages: Array<Record<string, unknown>> = [];
+    adapter.setEventSink((event: { type: string }) => events.push(event));
+    adapter.sendRpcMessage = (payload: Record<string, unknown>) => {
+      rpcMessages.push(payload);
+    };
+    adapter.state.status = "busy";
+    adapter.activeTurn = {
+      threadId: "thread_1",
+      turnId: "turn_1",
+      origin: "wechat",
+    };
+    adapter.state.activeTurnId = "turn_1";
+    adapter.state.activeTurnOrigin = "wechat";
+
+    adapter.handleRpcServerRequest(
+      8,
+      "item/permissions/requestApproval",
+      {
+        threadId: "thread_1",
+        turnId: "turn_1",
+        itemId: "call_1",
+        cwd: "C:\\repo",
+        reason: "Select a workspace root",
+        permissions: {
+          fileSystem: {
+            read: null,
+            write: [
+              "C:\\Users\\unlin\\.cli-bridge\\outbound-attachments\\2026-05-23",
+            ],
+          },
+        },
+      },
+    );
+
+    expect(rpcMessages).toEqual([
+      {
+        id: 8,
+        result: {
+          permissions: {},
+          scope: "turn",
+        },
+      },
+    ]);
+    expect(events.filter((event) => event.type === "approval_required")).toEqual([]);
+    expect(adapter.pendingApproval).toBeNull();
+    expect(adapter.state.pendingApproval).toBeUndefined();
+    expect(adapter.state.status).toBe("busy");
+  });
+
+  test("auto-approves low-risk Codex permissions with strict auto review", () => {
+    const generatedPath = path.join(process.cwd(), "generated");
+    const adapter = createBridgeAdapter({
+      kind: "codex",
+      command: "codex",
+      cwd: process.cwd(),
+      renderMode: "panel",
+    }) as any;
+    const events: Array<{ type: string }> = [];
+    const rpcMessages: Array<Record<string, unknown>> = [];
+    adapter.setEventSink((event: { type: string }) => events.push(event));
+    adapter.sendRpcMessage = (payload: Record<string, unknown>) => {
+      rpcMessages.push(payload);
+    };
+    adapter.state.status = "busy";
+    adapter.activeTurn = {
+      threadId: "thread_1",
+      turnId: "turn_1",
+      origin: "wechat",
+    };
+    adapter.state.activeTurnId = "turn_1";
+    adapter.state.activeTurnOrigin = "wechat";
+
+    adapter.handleRpcServerRequest(
+      13,
+      "item/permissions/requestApproval",
+      {
+        threadId: "thread_1",
+        turnId: "turn_1",
+        itemId: "call_1",
+        cwd: process.cwd(),
+        reason: "Need generated asset access.",
+        permissions: {
+          network: {
+            enabled: true,
+          },
+          fileSystem: {
+            read: null,
+            write: [generatedPath],
+          },
+        },
+      },
+    );
+
+    expect(rpcMessages).toEqual([
+      {
+        id: 13,
+        result: {
+          permissions: {
+            network: {
+              enabled: true,
+            },
+            fileSystem: {
+              read: null,
+              write: [generatedPath],
+            },
+          },
+          scope: "turn",
+          strictAutoReview: true,
+        },
+      },
+    ]);
+    expect(events.filter((event) => event.type === "approval_required")).toEqual([]);
+    expect(adapter.pendingApprovalRequests).toEqual([]);
+    expect(adapter.pendingApproval).toBeNull();
+    expect(adapter.state.pendingApproval).toBeUndefined();
+    expect(adapter.state.status).toBe("busy");
+  });
+
+  test("emits high-risk Codex permissions approvals and grants requested permissions on confirm", async () => {
+    const adapter = createBridgeAdapter({
+      kind: "codex",
+      command: "codex",
+      cwd: process.cwd(),
+      renderMode: "panel",
+    }) as any;
+    const events: Array<{ type: string; request?: unknown }> = [];
+    const rpcMessages: Array<Record<string, unknown>> = [];
+    adapter.setEventSink((event: { type: string; request?: unknown }) => events.push(event));
+    adapter.sendRpcMessage = (payload: Record<string, unknown>) => {
+      rpcMessages.push(payload);
+    };
+    adapter.rpcSocket = {
+      readyState: WebSocket.OPEN,
+      send() {},
+    };
+    adapter.state.status = "busy";
+    adapter.activeTurn = {
+      threadId: "thread_1",
+      turnId: "turn_1",
+      origin: "wechat",
+    };
+    adapter.state.activeTurnId = "turn_1";
+    adapter.state.activeTurnOrigin = "wechat";
+
+    adapter.handleRpcServerRequest(
+      9,
+      "item/permissions/requestApproval",
+      {
+        threadId: "thread_1",
+        turnId: "turn_1",
+        itemId: "call_1",
+        cwd: "C:\\repo",
+        reason: "Need system access.",
+        permissions: {
+          network: {
+            enabled: true,
+          },
+          fileSystem: {
+            read: null,
+            write: ["C:\\Windows\\System32"],
+          },
+        },
+      },
+    );
+
+    expect(events.map((event) => event.type)).toEqual(["status", "approval_state_changed", "approval_required"]);
+    expect(adapter.pendingApprovalRequests).toMatchObject([{
+      requestId: 9,
+      method: "item/permissions/requestApproval",
+      threadId: "thread_1",
+      turnId: "turn_1",
+      origin: "wechat",
+    }]);
+    expect(adapter.pendingApproval).toMatchObject({
+      summary:
+        "Codex needs approval before granting extra permissions: Need system access.",
+      commandPreview: "network access; write: C:\\Windows\\System32",
+    });
+    expect(adapter.state.status).toBe("awaiting_approval");
+
+    await expect(adapter.resolveApproval("confirm")).resolves.toBe(true);
+
+    expect(rpcMessages).toEqual([
+      {
+        id: 9,
+        result: {
+          permissions: {
+            network: {
+              enabled: true,
+            },
+            fileSystem: {
+              read: null,
+              write: ["C:\\Windows\\System32"],
+            },
+          },
+          scope: "turn",
+        },
+      },
+    ]);
+    expect(adapter.pendingApprovalRequests).toEqual([]);
+    expect(adapter.pendingApproval).toBeNull();
+    expect(adapter.state.pendingApproval).toBeNull();
+    expect(adapter.state.status).toBe("busy");
+  });
+
+  test("leaves Codex server requests it cannot answer to the local client", () => {
+    const adapter = createBridgeAdapter({
+      kind: "codex",
+      command: "codex",
+      cwd: process.cwd(),
+      renderMode: "panel",
+    }) as any;
+    const rpcMessages: Array<Record<string, unknown>> = [];
+    const events: any[] = [];
+    adapter.setEventSink((event: any) => events.push(event));
+    adapter.sendRpcMessage = (payload: Record<string, unknown>) => {
+      rpcMessages.push(payload);
+    };
+    adapter.activeTurn = { threadId: "thread_1", turnId: "turn_1", origin: "wechat" };
+
+    adapter.handleRpcServerRequest(10, "mcpServer/elicitation/request", {
+      threadId: "thread_1",
+      turnId: "turn_1",
+      serverName: "calendar",
+      mode: "form",
+      message: "Which calendar?",
+      requestedSchema: { type: "object", properties: { calendar: { type: "string" } } },
+    });
+    adapter.handleRpcServerRequest(11, "item/tool/call", {
+      threadId: "thread_1",
+      turnId: "turn_1",
+      callId: "call_1",
+      tool: "lookup_ticket",
+      arguments: {},
+    });
+    adapter.handleRpcServerRequest(12, "account/somethingNew", { threadId: "thread_1" });
+
+    expect(rpcMessages).toEqual([]);
+    expect(adapter.getState().pendingApprovals).toEqual([]);
+    expect(events.filter((event) => event.type === "notice").map((event) => event.text))
+      .toEqual([expect.stringContaining("calendar")]);
+  });
+
+  test("forwards Codex MCP tool approvals and answers them as elicitations", async () => {
+    const adapter = createBridgeAdapter({
+      kind: "codex",
+      command: "codex",
+      cwd: process.cwd(),
+      renderMode: "panel",
+    }) as any;
+    const rpcMessages: Array<Record<string, unknown>> = [];
+    adapter.setEventSink(() => undefined);
+    adapter.sendRpcMessage = (payload: Record<string, unknown>) => {
+      rpcMessages.push(payload);
+    };
+    adapter.activeTurn = { threadId: "thread_1", turnId: "turn_1", origin: "wechat" };
+    adapter.state.status = "busy";
+    const approval = (id: number, turnId: string | null) => adapter.handleRpcServerRequest(id, "mcpServer/elicitation/request", {
+      threadId: "thread_1",
+      turnId,
+      serverName: "github",
+      mode: "form",
+      message: "Allow the github MCP server to run tool \"create_issue\"?",
+      requestedSchema: { type: "object", properties: {} },
+      _meta: { codex_approval_kind: "mcp_tool_call", tool_name: "create_issue", tool_params: { title: "Bug" } },
+    });
+
+    approval(20, "turn_1");
+    approval(21, null);
+    expect(rpcMessages).toEqual([]);
+    expect(adapter.getState().pendingApprovals).toHaveLength(2);
+    expect(adapter.getState().pendingApproval).toMatchObject({
+      summary: "Allow the github MCP server to run tool \"create_issue\"?",
+      commandPreview: "github / create_issue {\"title\":\"Bug\"}",
+    });
+    expect(await adapter.resolveApproval("confirm", adapter.getState().pendingApproval.requestId)).toBe(true);
+    expect(await adapter.resolveApproval("deny", adapter.getState().pendingApproval.requestId)).toBe(true);
+    expect(rpcMessages).toEqual([
+      { id: 20, result: { action: "accept", content: {}, _meta: null } },
+      { id: 21, result: { action: "decline", content: null, _meta: null } },
+    ]);
+  });
+
+  test("answers Codex currentTime/read requests with whole Unix seconds", () => {
+    const adapter = createBridgeAdapter({
+      kind: "codex",
+      command: "codex",
+      cwd: process.cwd(),
+      renderMode: "panel",
+    }) as any;
+    const rpcMessages: Array<Record<string, unknown>> = [];
+    const before = Math.floor(Date.now() / 1_000);
+    adapter.sendRpcMessage = (payload: Record<string, unknown>) => {
+      rpcMessages.push(payload);
+    };
+
+    adapter.handleRpcServerRequest(12, "currentTime/read", {
+      threadId: "thread_1",
+    });
+
+    const after = Math.floor(Date.now() / 1_000);
+    expect(rpcMessages).toHaveLength(1);
+    expect(rpcMessages[0]?.id).toBe(12);
+    const currentTimeAt = (rpcMessages[0]?.result as { currentTimeAt: number }).currentTimeAt;
+    expect(Number.isInteger(currentTimeAt)).toBe(true);
+    expect(currentTimeAt).toBeGreaterThanOrEqual(before);
+    expect(currentTimeAt).toBeLessThanOrEqual(after);
+  });
+
+  test("uses current Codex initialize and thread-start fields", async () => {
+    const adapter = createBridgeAdapter({
+      kind: "codex",
+      command: "codex",
+      cwd: process.cwd(),
+      renderMode: "panel",
+    }) as any;
+    const requests: Array<{ method: string; params: Record<string, unknown> }> = [];
+    adapter.sendRpcRequest = async (method: string, params: Record<string, unknown>) => {
+      requests.push({ method, params });
+      return method === "thread/start" ? { thread: { id: "thread_current" } } : {};
+    };
+
+    await adapter.initializeRpcClient();
+    await expect(adapter.ensureThreadStarted()).resolves.toBe("thread_current");
+
+    expect(requests[0]).toMatchObject({
+      method: "initialize",
+      params: {
+        capabilities: {
+          experimentalApi: true,
+          requestAttestation: false,
+        },
+      },
+    });
+    expect(requests[1]).toEqual({
+      method: "thread/start",
+      params: {
+        cwd: process.cwd(),
+        serviceName: "wechat-bridge",
+      },
+    });
+  });
+
+  test("emits Codex user input requests and submits answers back to app-server", async () => {
+    const adapter = createBridgeAdapter({
+      kind: "codex",
+      command: "codex",
+      cwd: process.cwd(),
+      renderMode: "panel",
+    }) as any;
+    const events: Array<{ type: string; request?: unknown }> = [];
+    const rpcMessages: Array<Record<string, unknown>> = [];
+    adapter.setEventSink((event: { type: string; request?: unknown }) => events.push(event));
+    adapter.sendRpcMessage = (payload: Record<string, unknown>) => {
+      rpcMessages.push(payload);
+    };
+    adapter.state.status = "busy";
+    adapter.activeTurn = {
+      threadId: "thread_1",
+      turnId: "turn_1",
+      origin: "wechat",
+    };
+    adapter.state.activeTurnId = "turn_1";
+    adapter.state.activeTurnOrigin = "wechat";
+
+    adapter.handleRpcServerRequest(
+      9,
+      "item/tool/requestUserInput",
+      {
+        threadId: "thread_1",
+        turnId: "turn_1",
+        itemId: "call_1",
+        questions: [
+          {
+            id: "format",
+            header: "Format",
+            question: "Which output format should I use?",
+            options: [
+              {
+                label: "Markdown",
+                description: "Return Markdown.",
+              },
+            ],
+          },
+        ],
+      },
+    );
+
+    expect(events.map((event) => event.type)).toEqual([
+      "status",
+      "user_input_required",
+    ]);
+    expect(adapter.pendingUserInputRequest).toEqual({
+      requestId: 9,
+      method: "item/tool/requestUserInput",
+      threadId: "thread_1",
+      turnId: "turn_1",
+      origin: "wechat",
+      isBlocking: true,
+    });
+    expect(adapter.state.status).toBe("awaiting_input");
+    expect(adapter.state.pendingUserInputOrigin).toBe("wechat");
+    expect(adapter.state.pendingUserInput).toMatchObject({
+      questions: [
+        {
+          id: "format",
+          header: "Format",
+        },
+      ],
+    });
+
+    await expect(adapter.submitUserInput({ format: ["Markdown"] })).resolves.toBe(true);
+
+    expect(rpcMessages).toEqual([
+      {
+        id: 9,
+        result: {
+          answers: {
+            format: {
+              answers: ["Markdown"],
+            },
+          },
+        },
+      },
+    ]);
+    expect(adapter.pendingUserInputRequest).toBeNull();
+    expect(adapter.state.pendingUserInput).toBeNull();
+    expect(adapter.state.pendingUserInputOrigin).toBeUndefined();
+    expect(adapter.state.status).toBe("busy");
+  });
+
+  test("clears Codex user input state when the server resolves the request", () => {
+    const adapter = createBridgeAdapter({
+      kind: "codex",
+      command: "codex",
+      cwd: process.cwd(),
+      renderMode: "panel",
+    }) as any;
+    const events: Array<{ type: string }> = [];
+    adapter.setEventSink((event: { type: string }) => events.push(event));
+    adapter.pendingUserInputRequest = {
+      requestId: 10,
+      method: "item/tool/requestUserInput",
+      threadId: "thread_1",
+      turnId: "turn_1",
+      origin: "wechat",
+    };
+    adapter.state.pendingUserInput = {
+      summary: "Codex needs more information before the tool can continue.",
+      questions: [
+        {
+          id: "format",
+          header: "Format",
+          question: "Which output format should I use?",
+          isOther: false,
+          isSecret: false,
+          options: null,
+        },
+      ],
+    };
+    adapter.state.pendingUserInputOrigin = "wechat";
+    adapter.state.status = "awaiting_input";
+    adapter.activeTurn = {
+      threadId: "thread_1",
+      turnId: "turn_1",
+      origin: "wechat",
+    };
+
+    adapter.handleRpcNotification("serverRequest/resolved", {
+      threadId: "thread_1",
+      turnId: "turn_1",
+      requestId: 10,
+    });
+
+    expect(adapter.pendingUserInputRequest).toBeNull();
+    expect(adapter.state.pendingUserInput).toBeNull();
+    expect(adapter.state.pendingUserInputOrigin).toBeUndefined();
+    expect(adapter.state.status).toBe("busy");
+    expect(events.map((event) => event.type)).toEqual(["status"]);
+  });
+
+  test("auto-resolves non-blocking Codex user input after the compatibility timeout", async () => {
+    const adapter = createBridgeAdapter({
+      kind: "codex",
+      command: "codex",
+      cwd: process.cwd(),
+      renderMode: "panel",
+    }) as any;
+    const rpcMessages: Array<Record<string, unknown>> = [];
+    adapter.sendRpcMessage = (payload: Record<string, unknown>) => {
+      rpcMessages.push(payload);
+    };
+    adapter.userInputAutoResolutionDelayMs = 10;
+    adapter.state.status = "busy";
+    adapter.activeTurn = {
+      threadId: "thread_1",
+      turnId: "turn_1",
+      origin: "wechat",
+    };
+    adapter.state.activeTurnId = "turn_1";
+    adapter.state.activeTurnOrigin = "wechat";
+
+    adapter.handleRpcServerRequest(13, "item/tool/requestUserInput", {
+      threadId: "thread_1",
+      turnId: "turn_1",
+      itemId: "call_1",
+      isBlocking: false,
+      questions: [
+        {
+          id: "optional_context",
+          header: "Context",
+          question: "Add optional context?",
+          options: null,
+        },
+      ],
+    });
+
+    expect(adapter.pendingUserInputRequest?.isBlocking).toBe(false);
+    await wait(30);
+
+    expect(rpcMessages).toEqual([
+      {
+        id: 13,
+        result: {
+          answers: {},
+        },
+      },
+    ]);
+    expect(adapter.pendingUserInputRequest).toBeNull();
+    expect(adapter.state.pendingUserInput).toBeNull();
+    expect(adapter.state.status).toBe("busy");
+  });
+
+  test("mirrors the first local turn after /resume before shared thread follow catches up", () => {
+    const adapter = createBridgeAdapter({
+      kind: "codex",
+      command: "codex",
+      cwd: process.cwd(),
+      renderMode: "panel",
+    }) as any;
+    const events: Array<{ type: string; text?: string; threadId?: string }> = [];
+    adapter.setEventSink((event: { type: string; text?: string; threadId?: string }) =>
+      events.push(event),
+    );
+    adapter.sharedThreadId = "thread_old";
+    adapter.state.sharedSessionId = "thread_old";
+    adapter.state.sharedThreadId = "thread_old";
+    adapter.state.status = "idle";
+
+    adapter.handleRpcNotification("turn/started", {
+      threadId: "thread_new",
+      turnId: "turn_local_1",
+    });
+    adapter.handleRpcNotification("item/started", {
+      threadId: "thread_new",
+      turnId: "turn_local_1",
+      item: {
+        type: "userMessage",
+        id: "item_1",
+        content: [
+          {
+            type: "text",
+            text: "First local turn after /resume",
+            text_elements: [],
+          },
+        ],
+      },
+    });
+
+    expect(adapter.activeTurn).toEqual({
+      threadId: "thread_new",
+      turnId: "turn_local_1",
+      origin: "local",
+    });
+    expect(
+      events
+        .filter((event) => event.type === "thread_switched" || event.type === "mirrored_user_input")
+        .map((event) =>
+          event.type === "thread_switched"
+            ? { type: event.type, threadId: event.threadId }
+            : { type: event.type, text: event.text },
+        ),
+    ).toEqual([
+      {
+        type: "thread_switched",
+        threadId: "thread_new",
+      },
+      {
+        type: "mirrored_user_input",
+        text: "First local turn after /resume",
+      },
+    ]);
+  });
+
+  test("mirrors the first local turn during startup before any shared thread is established", () => {
+    const adapter = createBridgeAdapter({
+      kind: "codex",
+      command: "codex",
+      cwd: process.cwd(),
+      renderMode: "panel",
+    }) as any;
+    const events: Array<{ type: string; text?: string; threadId?: string }> = [];
+    adapter.setEventSink((event: { type: string; text?: string; threadId?: string }) =>
+      events.push(event),
+    );
+    adapter.state.status = "idle";
+
+    adapter.handleRpcNotification("item/started", {
+      threadId: "thread_bootstrap_1",
+      turnId: "turn_local_bootstrap_1",
+      item: {
+        type: "userMessage",
+        id: "item_bootstrap_1",
+        content: [
+          {
+            type: "text",
+            text: "First local turn after bridge startup",
+            text_elements: [],
+          },
+        ],
+      },
+    });
+    adapter.handleRpcNotification("turn/started", {
+      threadId: "thread_bootstrap_1",
+      turnId: "turn_local_bootstrap_1",
+    });
+
+    expect(adapter.activeTurn).toEqual({
+      threadId: "thread_bootstrap_1",
+      turnId: "turn_local_bootstrap_1",
+      origin: "local",
+    });
+    expect(
+      events
+        .filter((event) => event.type === "thread_switched" || event.type === "mirrored_user_input")
+        .map((event) =>
+          event.type === "thread_switched"
+            ? { type: event.type, threadId: event.threadId }
+            : { type: event.type, text: event.text },
+        ),
+    ).toEqual([
+      {
+        type: "thread_switched",
+        threadId: "thread_bootstrap_1",
+      },
+      {
+        type: "mirrored_user_input",
+        text: "First local turn after bridge startup",
+      },
+    ]);
+  });
+
+  test("mirrors the first local turn after /resume even when item/started arrives before turn/started", () => {
+    const adapter = createBridgeAdapter({
+      kind: "codex",
+      command: "codex",
+      cwd: process.cwd(),
+      renderMode: "panel",
+    }) as any;
+    const events: Array<{ type: string; text?: string; threadId?: string }> = [];
+    adapter.setEventSink((event: { type: string; text?: string; threadId?: string }) =>
+      events.push(event),
+    );
+    adapter.sharedThreadId = "thread_old";
+    adapter.state.sharedSessionId = "thread_old";
+    adapter.state.sharedThreadId = "thread_old";
+    adapter.state.status = "idle";
+
+    adapter.handleRpcNotification("item/started", {
+      threadId: "thread_newer",
+      turnId: "turn_local_newer",
+      item: {
+        type: "userMessage",
+        id: "item_newer",
+        content: [
+          {
+            type: "text",
+            text: "First local turn after /resume with item first",
+            text_elements: [],
+          },
+        ],
+      },
+    });
+    adapter.handleRpcNotification("turn/started", {
+      threadId: "thread_newer",
+      turnId: "turn_local_newer",
+    });
+
+    expect(adapter.activeTurn).toEqual({
+      threadId: "thread_newer",
+      turnId: "turn_local_newer",
+      origin: "local",
+    });
+    expect(
+      events
+        .filter((event) => event.type === "thread_switched" || event.type === "mirrored_user_input")
+        .map((event) =>
+          event.type === "thread_switched"
+            ? { type: event.type, threadId: event.threadId }
+            : { type: event.type, text: event.text },
+        ),
+    ).toEqual([
+      {
+        type: "thread_switched",
+        threadId: "thread_newer",
+      },
+      {
+        type: "mirrored_user_input",
+        text: "First local turn after /resume with item first",
+      },
+    ]);
+  });
+
+  test("does not follow invisible Codex threads while the visible client is connected", () => {
+    const adapter = new CodexPtyAdapter({
+      kind: "codex",
+      command: "codex",
+      cwd: process.cwd(),
+      renderMode: "headless",
+    }) as any;
+    const events: Array<{ type: string; threadId?: string }> = [];
+    adapter.setEventSink((event: { type: string; threadId?: string }) => events.push(event));
+    adapter.visibleThreadProxy = { connected: true, url: "ws://127.0.0.1:32123" };
+    adapter.appServerPort = 32124;
+    adapter.appServerAuthToken = "test-token";
+    expect(adapter.getLocalClientEndpoint().serverUrl).toBe("ws://127.0.0.1:32123");
+    adapter.updateSharedThread("thread_visible");
+
+    adapter.handleRpcNotification("thread/status/changed", {
+      threadId: "thread_invisible",
+      status: { type: "idle" },
+    });
+    adapter.handleRpcNotification("thread/started", {
+      thread: { id: "thread_invisible", cwd: process.cwd() },
+    });
+    adapter.handleRpcNotification("turn/started", {
+      threadId: "thread_invisible",
+      turnId: "turn_invisible",
+    });
+    expect(adapter.state.sharedThreadId).toBe("thread_visible");
+    expect(events.filter((event) => event.type === "thread_switched")).toHaveLength(0);
+
+    adapter.trackLocalSharedThread("thread_restored", {
+      reason: "local_follow",
+      signal: "visible_request",
+    });
+    expect(adapter.state.sharedThreadId).toBe("thread_restored");
+    expect(events.filter((event) => event.type === "thread_switched")).toEqual([
+      expect.objectContaining({ threadId: "thread_restored" }),
+    ]);
+  });
+
+  test("pauses WeChat input when the visible Codex terminal resumes outside the bridge workspace", async () => {
+    const cwd = process.cwd();
+    const adapter = new CodexPtyAdapter({ kind: "codex", command: "codex", cwd, renderMode: "headless" }) as any;
+    const events: Array<{ type: string; text?: string; threadId?: string }> = [];
+    adapter.setEventSink((event: { type: string; text?: string; threadId?: string }) => events.push(event));
+    adapter.visibleThreadProxy = { connected: true };
+    adapter.updateSharedThread("thread_old");
+
+    adapter.handleVisibleCodexThreadOpened("thread_other", path.dirname(cwd));
+    adapter.handleVisibleCodexThreadOpened("thread_other", path.dirname(cwd));
+    expect(adapter.state.sharedThreadId).toBe("thread_old");
+    expect(events.filter((event) => event.type === "notice")).toHaveLength(1);
+    expect(events.find((event) => event.type === "notice")?.text).toContain("WeChat input is paused");
+    await expect(adapter.sendInput("must not reach the old thread")).rejects.toThrow("outside the bridge workspace");
+    await expect(adapter.setPlanMode(true)).rejects.toThrow("outside the bridge workspace");
+    await expect(adapter.selectModel("model")).rejects.toThrow("outside the bridge workspace");
+
+    adapter.handleVisibleCodexThreadOpened("thread_old", cwd);
+    expect(adapter.visibleOutOfWorkspaceThreadId).toBeNull();
+    expect(events.filter((event) => event.type === "notice")).toHaveLength(2);
+    expect(events.filter((event) => event.type === "notice")[1]?.text).toContain("WeChat input has resumed");
+  });
+
+  test("follows a visible terminal turn in a resumed thread of the same workspace", () => {
+    const homeDirectory = makeTempDirectory();
+    process.env.HOME = homeDirectory;
+    process.env.USERPROFILE = homeDirectory;
+    const cwd = path.join(homeDirectory, "workspace");
+    const sessionsDir = path.join(homeDirectory, ".codex", "sessions", "2026", "09", "28");
+    for (const [threadId, threadCwd] of [
+      ["thread_visible_restored", cwd],
+      ["thread_other_workspace", homeDirectory],
+    ]) {
+      writeTextFile(path.join(sessionsDir, `${threadId}.jsonl`), JSON.stringify({
+        type: "session_meta",
+        payload: { id: threadId, cwd: threadCwd, source: "cli" },
+      }));
+    }
+    const adapter = new CodexPtyAdapter({ kind: "codex", command: "codex", cwd, renderMode: "headless" }) as any;
+    const events: Array<{ type: string; threadId?: string }> = [];
+    adapter.setEventSink((event: { type: string; threadId?: string }) => events.push(event));
+    adapter.visibleThreadProxy = { connected: true };
+    adapter.updateSharedThread("thread_old");
+
+    adapter.handleVisibleCodexTurn("thread_other_workspace");
+    expect(adapter.state.sharedThreadId).toBe("thread_old");
+    adapter.handleVisibleCodexTurn("thread_visible_restored");
+    expect(adapter.state.sharedThreadId).toBe("thread_visible_restored");
+    expect(events.filter((event) => event.type === "thread_switched")).toEqual([
+      expect.objectContaining({ threadId: "thread_visible_restored" }),
+    ]);
+  });
+
+  test("announces the startup thread after the local follow candidate settles", async () => {
+    const adapter = createBridgeAdapter({
+      kind: "codex",
+      command: "codex",
+      cwd: process.cwd(),
+      renderMode: "panel",
+    }) as any;
+    const events: Array<{ type: string; threadId?: string }> = [];
+    adapter.setEventSink((event: { type: string; threadId?: string }) => events.push(event));
+    adapter.state.status = "idle";
+
+    adapter.handleRpcNotification("thread/status/changed", {
+      threadId: "thread_settle_1",
+      status: {
+        type: "idle",
+      },
+    });
+
+    await wait(220);
+
+    expect(
+      events
+        .filter((event) => event.type === "thread_switched")
+        .map((event) => ({ type: event.type, threadId: event.threadId })),
+    ).toEqual([
+      {
+        type: "thread_switched",
+        threadId: "thread_settle_1",
+      },
+    ]);
+  });
+
+  test("only announces the latest startup thread candidate when the first one is replaced", async () => {
+    const adapter = createBridgeAdapter({
+      kind: "codex",
+      command: "codex",
+      cwd: process.cwd(),
+      renderMode: "panel",
+    }) as any;
+    const events: Array<{ type: string; threadId?: string }> = [];
+    adapter.setEventSink((event: { type: string; threadId?: string }) => events.push(event));
+    adapter.state.status = "idle";
+
+    adapter.handleRpcNotification("thread/status/changed", {
+      threadId: "thread_stale_candidate",
+      status: {
+        type: "idle",
+      },
+    });
+    await wait(40);
+    adapter.handleRpcNotification("thread/status/changed", {
+      threadId: "thread_final_candidate",
+      status: {
+        type: "idle",
+      },
+    });
+
+    await wait(220);
+
+    expect(
+      events
+        .filter((event) => event.type === "thread_switched")
+        .map((event) => ({ type: event.type, threadId: event.threadId })),
+    ).toEqual([
+      {
+        type: "thread_switched",
+        threadId: "thread_final_candidate",
+      },
+    ]);
+  });
+});
+
+describe("findRecentCodexSessionFileForCwd", () => {
+  test("finds a recently updated historical thread for the current cwd", () => {
+    const homeDirectory = makeTempDirectory();
+    process.env.HOME = homeDirectory;
+    process.env.USERPROFILE = homeDirectory;
+
+    const cwd = "C:\\repo";
+    const sessionFilePath = path.join(
+      homeDirectory,
+      ".codex",
+      "sessions",
+      "2025",
+      "12",
+      "31",
+      "historical-thread.jsonl",
+    );
+    writeTextFile(
+      sessionFilePath,
+      [
+        JSON.stringify({
+          type: "session_meta",
+          payload: {
+            id: "thread_historical_123",
+            cwd,
+            source: "cli",
+            timestamp: "2025-12-31T10:00:00.000Z",
+          },
+        }),
+        JSON.stringify({
+          type: "event_msg",
+          payload: {
+            type: "user_message",
+            message: "Resume this old thread.",
+          },
+          timestamp: "2026-03-23T12:00:01.000Z",
+        }),
+      ].join("\n"),
+    );
+    const freshMtime = new Date("2026-03-23T12:00:05.000Z");
+    fs.utimesSync(sessionFilePath, freshMtime, freshMtime);
+
+    const recent = findRecentCodexSessionFileForCwd(cwd, Date.parse("2026-03-23T12:00:00.000Z"));
+
+    expect(recent).not.toBeNull();
+    expect(recent?.threadId).toBe("thread_historical_123");
+    expect(recent?.filePath).toBe(sessionFilePath);
+  });
+
+  test("only accepts trusted CLI or wechat-bridge vscode sessions for recent fallback", () => {
+    const homeDirectory = makeTempDirectory();
+    process.env.HOME = homeDirectory;
+    process.env.USERPROFILE = homeDirectory;
+
+    const cwd = "C:\\repo";
+    const desktopSessionPath = path.join(
+      homeDirectory,
+      ".codex",
+      "sessions",
+      "2026",
+      "03",
+      "23",
+      "desktop-thread.jsonl",
+    );
+    const bridgeSessionPath = path.join(
+      homeDirectory,
+      ".codex",
+      "sessions",
+      "2026",
+      "03",
+      "23",
+      "bridge-thread.jsonl",
+    );
+    const foreignVscodeSessionPath = path.join(
+      homeDirectory,
+      ".codex",
+      "sessions",
+      "2026",
+      "03",
+      "23",
+      "foreign-vscode-thread.jsonl",
+    );
+
+    writeTextFile(
+      desktopSessionPath,
+      [
+        JSON.stringify({
+          type: "session_meta",
+          payload: {
+            id: "thread_desktop",
+            cwd,
+            source: "vscode",
+            originator: "Codex Desktop",
+            timestamp: "2026-03-23T12:00:00.000Z",
+          },
+        }),
+      ].join("\n"),
+    );
+    const desktopMtime = new Date("2026-03-23T12:00:08.000Z");
+    fs.utimesSync(desktopSessionPath, desktopMtime, desktopMtime);
+
+    writeTextFile(
+      foreignVscodeSessionPath,
+      [
+        JSON.stringify({
+          type: "session_meta",
+          payload: {
+            id: "thread_foreign_vscode",
+            cwd,
+            source: "vscode",
+            originator: "Some Other Integration",
+            timestamp: "2026-03-23T12:00:00.500Z",
+          },
+        }),
+      ].join("\n"),
+    );
+    const foreignMtime = new Date("2026-03-23T12:00:09.000Z");
+    fs.utimesSync(foreignVscodeSessionPath, foreignMtime, foreignMtime);
+
+    writeTextFile(
+      bridgeSessionPath,
+      [
+        JSON.stringify({
+          type: "session_meta",
+          payload: {
+            id: "thread_bridge",
+            cwd,
+            source: "vscode",
+            originator: "wechat-bridge",
+            timestamp: "2026-03-23T12:00:01.000Z",
+          },
+        }),
+      ].join("\n"),
+    );
+    const bridgeMtime = new Date("2026-03-23T12:00:05.000Z");
+    fs.utimesSync(bridgeSessionPath, bridgeMtime, bridgeMtime);
+
+    const recent = findRecentCodexSessionFileForCwd(cwd, Date.parse("2026-03-23T12:00:00.000Z"));
+
+    expect(recent).not.toBeNull();
+    expect(recent?.threadId).toBe("thread_bridge");
+    expect(recent?.filePath).toBe(bridgeSessionPath);
+  });
+});
+
+describe("extractCodexFinalTextFromItem", () => {
+  test("returns only final-answer agent messages", () => {
+    expect(
+      extractCodexFinalTextFromItem({
+        type: "agentMessage",
+        id: "msg_1",
+        phase: "final_answer",
+        text: "Final reply",
+      }),
+    ).toBe("Final reply");
+  });
+
+  test("ignores commentary and non-agent items", () => {
+    expect(
+      extractCodexFinalTextFromItem({
+        type: "agentMessage",
+        id: "msg_2",
+        phase: "commentary",
+        text: "Thinking...",
+      }),
+    ).toBeNull();
+
+    expect(
+      extractCodexFinalTextFromItem({
+        type: "commandExecution",
+        id: "cmd_1",
+      }),
+    ).toBeNull();
+  });
+});
+
+describe("extractCodexUserMessageText", () => {
+  test("extracts plain text user input", () => {
+    expect(
+      extractCodexUserMessageText({
+        type: "userMessage",
+        id: "msg_1",
+        content: [
+          {
+            type: "text",
+            text: "List the files in this directory.",
+            text_elements: [],
+          },
+        ],
+      }),
+    ).toBe("List the files in this directory.");
+  });
+
+  test("summarizes non-text inputs for mirrored local prompts", () => {
+    expect(
+      extractCodexUserMessageText({
+        type: "userMessage",
+        id: "msg_2",
+        content: [
+          {
+            type: "mention",
+            name: "repo",
+            path: "app://repo",
+          },
+          {
+            type: "localImage",
+            path: "C:\\repo\\diagram.png",
+          },
+        ],
+      }),
+    ).toBe("[mention: repo]\n[local image: C:\\repo\\diagram.png]");
+  });
+});
+
+describe("listCodexResumeThreads", () => {
+  test("lists the latest saved threads for the current working directory", () => {
+    const homeDirectory = makeTempDirectory();
+    const previousHome = process.env.HOME;
+    const previousUserProfile = process.env.USERPROFILE;
+
+    process.env.HOME = homeDirectory;
+    process.env.USERPROFILE = homeDirectory;
+
+    try {
+      const sessionsRoot = path.join(homeDirectory, ".codex", "sessions", "2026", "03", "23");
+      const repoCwd = "C:\\repo";
+      const otherCwd = "C:\\other";
+
+      writeTextFile(
+        path.join(sessionsRoot, "thread-a.jsonl"),
+        [
+          JSON.stringify({
+            timestamp: "2026-03-23T10:00:00.000Z",
+            type: "session_meta",
+            payload: {
+              id: "thread_a",
+              timestamp: "2026-03-23T10:00:00.000Z",
+              cwd: repoCwd,
+              source: "cli",
+            },
+          }),
+          JSON.stringify({
+            timestamp: "2026-03-23T10:01:00.000Z",
+            type: "event_msg",
+            payload: {
+              type: "user_message",
+              message: "Inspect the current bridge implementation.",
+            },
+          }),
+        ].join("\n"),
+      );
+
+      writeTextFile(
+        path.join(sessionsRoot, "thread-b.jsonl"),
+        [
+          JSON.stringify({
+            timestamp: "2026-03-23T11:00:00.000Z",
+            type: "session_meta",
+            payload: {
+              id: "thread_b",
+              timestamp: "2026-03-23T11:00:00.000Z",
+              cwd: repoCwd,
+              source: "cli",
+            },
+          }),
+          JSON.stringify({
+            timestamp: "2026-03-23T11:02:00.000Z",
+            type: "event_msg",
+            payload: {
+              type: "user_message",
+              message: "Resume the latest saved thread.",
+            },
+          }),
+        ].join("\n"),
+      );
+
+      writeTextFile(
+        path.join(sessionsRoot, "thread-other.jsonl"),
+        [
+          JSON.stringify({
+            timestamp: "2026-03-23T12:00:00.000Z",
+            type: "session_meta",
+            payload: {
+              id: "thread_other",
+              timestamp: "2026-03-23T12:00:00.000Z",
+              cwd: otherCwd,
+              source: "cli",
+            },
+          }),
+        ].join("\n"),
+      );
+
+      const candidates = listCodexResumeThreads(repoCwd, 10);
+      expect(candidates).toHaveLength(2);
+      expect(candidates[0]?.sessionId).toBe("thread_b");
+      expect(candidates[0]?.threadId).toBe("thread_b");
+      expect(candidates[0]?.title).toContain("Resume the latest saved thread");
+      expect(candidates[1]?.sessionId).toBe("thread_a");
+      expect(candidates[1]?.threadId).toBe("thread_a");
+    } finally {
+      if (previousHome === undefined) {
+        delete process.env.HOME;
+      } else {
+        process.env.HOME = previousHome;
+      }
+
+      if (previousUserProfile === undefined) {
+        delete process.env.USERPROFILE;
+      } else {
+        process.env.USERPROFILE = previousUserProfile;
+      }
+    }
+  });
+});

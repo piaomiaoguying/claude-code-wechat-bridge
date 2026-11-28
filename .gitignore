@@ -1,0 +1,28 @@
+node_modules/
+.npm-cache/
+dist/
+.astro/
+site/public/assets/real/
+site/public/assets/generated/
+.claude/
+~/
+log.md
+.codex-app-schema/
+.codex-app-ts/
+tmp-codex-*.log
+plan/
+architecture/
+git-log.md
+
+# Internal planning/audit documents — local-only per AGENTS.md Mandatory Owner Workflow rule 3.
+# Kept untracked so a blanket `git add docs/` cannot pick them up accidentally.
+docs/channel-agnostic-orchestration-plan.md
+docs/turn-routing-hardening-plan.md
+docs/cli-compatibility-and-routing-audit.md
+docs/cli-compatibility.md
+
+.worktrees/
+.omc/
+BRIDGE-SETUP-LOCAL.md
+BRIDGE-OPS-EXPLORATION.md
+docs/claude-busy-input-queue-feasibility.md
