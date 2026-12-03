@@ -26,3 +26,7 @@ docs/cli-compatibility.md
 BRIDGE-SETUP-LOCAL.md
 BRIDGE-OPS-EXPLORATION.md
 docs/claude-busy-input-queue-feasibility.md
+
+# Local collaboration notes — this directory's publishing workflow is a local
+# arrangement, not part of the published project.
+CLAUDE.md

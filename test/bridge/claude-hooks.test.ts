@@ -340,6 +340,59 @@ describe("extractClaudeAssistantMessageText", () => {
 });
 
 describe("extractClaudeTranscriptFinalReply", () => {
+  // A paragraph long enough (or structured enough) to carry real content, as
+  // opposed to the one-line progress notes a tool-driven turn emits.
+  const SUBSTANTIVE = [
+    "I checked both documents and every paragraph about the warning.",
+    "",
+    "| # | where | now | becomes |",
+    "|---|---|---|---|",
+    "| 1 | 2.1 flow | no render and warn | no render |",
+    "| 2 | 3.1.3 table | record a warning | nothing |",
+    "",
+    "The remaining warnings belong to failures, so they stay.",
+  ].join("\n");
+  const FULL_CHANGE_LIST = [
+    "Here is the full change list:",
+    "",
+    "| # | where | now | becomes |",
+    "|---|---|---|---|",
+    "| 1 | 2.1 flow | no render and warn | no render |",
+    "| 2 | 3.2.2 rules | record a warning | nothing |",
+  ].join("\n");
+
+  const userPrompt = (text: string, extra: Record<string, unknown> = {}) =>
+    JSON.stringify({
+      type: "user",
+      message: { role: "user", content: text },
+      ...extra,
+    });
+  const toolResult = () =>
+    JSON.stringify({
+      type: "user",
+      message: {
+        role: "user",
+        content: [{ type: "tool_result", tool_use_id: "call_1", content: "ok" }],
+      },
+    });
+  const assistantText = (text: string, stopReason: string | null = null) =>
+    JSON.stringify({
+      type: "assistant",
+      message: { role: "assistant", content: [{ type: "text", text }], stop_reason: stopReason },
+    });
+  const assistantToolUse = () =>
+    JSON.stringify({
+      type: "assistant",
+      message: {
+        role: "assistant",
+        content: [
+          { type: "thinking", thinking: "Inspecting files" },
+          { type: "tool_use", id: "call_1", name: "Read", input: {} },
+        ],
+        stop_reason: "tool_use",
+      },
+    });
+
   test("extracts the last end-turn assistant text from a Claude transcript", () => {
     const transcript = [
       JSON.stringify({
@@ -373,6 +426,128 @@ describe("extractClaudeTranscriptFinalReply", () => {
     ].join("\n");
 
     expect(extractClaudeTranscriptFinalReply(transcript)).toBe("Recovered.\n\nSummary");
+  });
+
+  test("keeps the narration written before a tool call", () => {
+    const transcript = [
+      userPrompt("check the docs"),
+      assistantText(FULL_CHANGE_LIST),
+      assistantToolUse(),
+      toolResult(),
+      assistantText("Saved as a draft. Confirm the two points?", "end_turn"),
+    ].join("\n");
+
+    expect(extractClaudeTranscriptFinalReply(transcript)).toBe(
+      `${FULL_CHANGE_LIST}\n\nSaved as a draft. Confirm the two points?`,
+    );
+  });
+
+  test("stops at the operator prompt that opened the turn", () => {
+    const transcript = [
+      userPrompt("first question"),
+      assistantText("Answer to the first question.", "end_turn"),
+      userPrompt("second question"),
+      assistantText(SUBSTANTIVE),
+      assistantToolUse(),
+      toolResult(),
+      assistantText("Part two of the second answer.", "end_turn"),
+    ].join("\n");
+
+    expect(extractClaudeTranscriptFinalReply(transcript)).toBe(
+      `${SUBSTANTIVE}\n\nPart two of the second answer.`,
+    );
+  });
+
+  test("does not merge a completed earlier turn when the prompt is outside the tail", () => {
+    const transcript = [
+      assistantText("Answer from the previous turn.", "end_turn"),
+      assistantText(SUBSTANTIVE),
+      assistantToolUse(),
+      toolResult(),
+      assistantText("Closing line of the current turn.", "end_turn"),
+    ].join("\n");
+
+    expect(extractClaudeTranscriptFinalReply(transcript)).toBe(
+      `${SUBSTANTIVE}\n\nClosing line of the current turn.`,
+    );
+  });
+
+  test("reports only the tail while a turn is still streaming", () => {
+    const transcript = [
+      userPrompt("do the work"),
+      assistantText("Starting the scan."),
+      assistantToolUse(),
+      toolResult(),
+      assistantText("Half-written narration"),
+    ].join("\n");
+
+    expect(extractClaudeTranscriptFinalReply(transcript)).toBe("Half-written narration");
+  });
+
+  test("ignores sidechain assistant text", () => {
+    const transcript = [
+      userPrompt("delegate this"),
+      assistantText(SUBSTANTIVE),
+      JSON.stringify({
+        type: "assistant",
+        isSidechain: true,
+        message: { role: "assistant", content: [{ type: "text", text: "Subagent chatter" }], stop_reason: "end_turn" },
+      }),
+      assistantText("The subagent finished.", "end_turn"),
+    ].join("\n");
+
+    expect(extractClaudeTranscriptFinalReply(transcript)).toBe(
+      `${SUBSTANTIVE}\n\nThe subagent finished.`,
+    );
+  });
+
+  test("treats a harness-injected skill body as part of the same turn", () => {
+    const transcript = [
+      userPrompt("handle the todo"),
+      assistantText(SUBSTANTIVE),
+      JSON.stringify({
+        type: "user",
+        isMeta: true,
+        turnCompanion: true,
+        message: { role: "user", content: [{ type: "text", text: "Base directory for this skill: /x" }] },
+      }),
+      assistantText("Done. The todo was closed.", "end_turn"),
+    ].join("\n");
+
+    expect(extractClaudeTranscriptFinalReply(transcript)).toBe(
+      `${SUBSTANTIVE}\n\nDone. The todo was closed.`,
+    );
+  });
+
+  test("returns null when the prompt produced no reply", () => {
+    const transcript = [
+      userPrompt("ping"),
+      assistantText("No response requested.", "stop_sequence"),
+    ].join("\n");
+
+    expect(extractClaudeTranscriptFinalReply(transcript)).toBeNull();
+  });
+
+  test("drops one-line progress notes that carry no content", () => {
+    const transcript = [
+      userPrompt("handle the todo"),
+      assistantText("先加载 skill。"),
+      assistantToolUse(),
+      toolResult(),
+      assistantText(SUBSTANTIVE),
+      assistantToolUse(),
+      toolResult(),
+      assistantText("Done, the todo is closed.", "end_turn"),
+    ].join("\n");
+
+    expect(extractClaudeTranscriptFinalReply(transcript)).toBe(
+      `${SUBSTANTIVE}\n\nDone, the todo is closed.`,
+    );
+  });
+
+  test("returns null when the turn wrote no text", () => {
+    const transcript = [userPrompt("run it"), assistantToolUse(), toolResult()].join("\n");
+    expect(extractClaudeTranscriptFinalReply(transcript)).toBeNull();
   });
 });
 

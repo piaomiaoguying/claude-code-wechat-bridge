@@ -2323,11 +2323,16 @@ export class ClaudeCompanionAdapter extends AbstractPtyAdapter {
   }
 
   private resolveClaudeFinalReplyText(payload: { last_assistant_message?: string }): string {
-    return (
-      extractClaudeAssistantMessageText(payload) ||
-      this.readClaudeTranscriptFinalReply() ||
-      normalizeClaudeAssistantMessage(payload)
-    );
+    // The payload only carries the closing assistant message; the transcript
+    // has every paragraph the turn wrote before its tool calls. Prefer the
+    // transcript, but fall back to the payload whenever the transcript lags
+    // behind it, so a stale read never replaces the newest reply.
+    const payloadText = extractClaudeAssistantMessageText(payload);
+    const transcriptText = this.readClaudeTranscriptFinalReply();
+    if (transcriptText && (!payloadText || transcriptText.includes(payloadText))) {
+      return transcriptText;
+    }
+    return payloadText || transcriptText || normalizeClaudeAssistantMessage(payload);
   }
 
   private handleClaudeStop(payload: {

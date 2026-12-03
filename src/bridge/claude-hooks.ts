@@ -80,6 +80,8 @@ const FILE_MUTATION_TOOL_NAMES = new Set([
 
 type ClaudeTranscriptAssistantEntry = {
   type?: string;
+  isSidechain?: boolean;
+  isMeta?: boolean;
   message?: {
     role?: string;
     content?: unknown;
@@ -474,9 +476,49 @@ function extractClaudeAssistantContentText(content: unknown): string {
   return parts.join("\n\n").trim();
 }
 
+/**
+ * A `user` entry that starts a new operator turn. Tool results, skill bodies
+ * and harness notices ride on the same turn, so only a real prompt ends the
+ * search for the reply.
+ */
+function isClaudeTranscriptTurnBoundary(entry: ClaudeTranscriptAssistantEntry): boolean {
+  if (entry.type !== "user" || entry.isSidechain === true || entry.isMeta === true) {
+    return false;
+  }
+  const content = entry.message?.content;
+  if (
+    Array.isArray(content)
+    && content.some(
+      (item) => item && typeof item === "object" && (item as { type?: string }).type === "tool_result",
+    )
+  ) {
+    return false;
+  }
+  const text = extractClaudeUserContentText(content);
+  return !/^\s*<(task-notification|system-reminder)\b/i.test(text);
+}
+
+/**
+ * Whether a paragraph written before the turn's closing line carries enough
+ * substance to forward. Tool-driven turns narrate constantly ("I'll check the
+ * log", "Reading the template"); forwarding all of it buries the answer, so
+ * only paragraphs long enough to hold a list, table or explanation survive.
+ */
+function isClaudeSubstantiveParagraph(text: string): boolean {
+  const length = Array.from(text).length;
+  return length >= 200 || (text.includes("\n") && length >= 80);
+}
+
+/**
+ * The reply a finished turn produced. One turn can narrate, call tools, and
+ * narrate again; only the closing `end_turn` text used to survive, which
+ * dropped every paragraph written before a tool call. Collect the substantial
+ * ones from the last operator prompt onward, then append the closing line.
+ */
 export function extractClaudeTranscriptFinalReply(rawTranscript: string): string | null {
   const lines = rawTranscript.split(/\r?\n/);
-  let fallbackText: string | null = null;
+  const texts: string[] = [];
+  let sawEndTurn = false;
 
   for (let index = lines.length - 1; index >= 0; index -= 1) {
     const line = lines[index]?.trim();
@@ -495,8 +537,26 @@ export function extractClaudeTranscriptFinalReply(rawTranscript: string): string
       continue;
     }
 
+    if (isClaudeTranscriptTurnBoundary(parsed)) {
+      break;
+    }
+
     if (parsed.type !== "assistant" || !parsed.message || parsed.message.role !== "assistant") {
       continue;
+    }
+
+    // Subagents keep their own transcript; a sidechain line here is not part
+    // of this turn's answer, but it must not cut the scan either.
+    if (parsed.isSidechain === true) {
+      continue;
+    }
+
+    const stopReason = parsed.message.stop_reason;
+
+    // Once a finished turn is already in hand, the next `end_turn` belongs to
+    // the turn before it, so stop rather than merging two turns together.
+    if (sawEndTurn && stopReason === "end_turn") {
+      break;
     }
 
     const text = extractClaudeAssistantContentText(parsed.message.content);
@@ -504,14 +564,36 @@ export function extractClaudeTranscriptFinalReply(rawTranscript: string): string
       continue;
     }
 
-    if (parsed.message.stop_reason === "end_turn") {
-      return text;
+    // A `stop_sequence` stub is the harness answering on the model's behalf,
+    // not something the turn produced, so it never becomes the reply.
+    if (stopReason === "stop_sequence") {
+      continue;
     }
 
-    fallbackText ??= text;
+    texts.unshift(text);
+    if (stopReason === "end_turn") {
+      sawEndTurn = true;
+    }
   }
 
-  return fallbackText;
+  if (texts.length === 0) {
+    return null;
+  }
+
+  // A finished turn always closes with `end_turn`. Without it the writing may
+  // still be in flight, so only the newest paragraph is a safe answer rather
+  // than narration that describes work it has not finished.
+  if (!sawEndTurn) {
+    return texts[texts.length - 1]!;
+  }
+
+  const closing = texts[texts.length - 1]!;
+  const narration = texts
+    .slice(0, -1)
+    .filter(isClaudeSubstantiveParagraph)
+    // A paragraph the closing line repeats adds nothing.
+    .filter((text) => !closing.includes(text));
+  return narration.length > 0 ? [...narration, closing].join("\n\n") : closing;
 }
 
 const CLAUDE_TRANSCRIPT_TAIL_BYTES = 1024 * 1024;
