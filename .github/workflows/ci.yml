@@ -32,7 +32,12 @@ jobs:
   quality:
     name: Quality (${{ matrix.os }}, Node ${{ matrix.node_version }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    # The gate itself needs about a minute; everything beyond that is the
+    # macOS arm64 runner queue, which GitHub frequently cannot clear in time
+    # ("The job was not acquired by Runner of type hosted"). A 15-minute cap
+    # turned that queue wait into a red check, so allow for it generously —
+    # and cap the actual work separately below, where a real hang would show.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -77,7 +82,10 @@ jobs:
       - name: Typecheck
         run: bun run typecheck:src
 
+      # The suite takes about a minute; this cap catches a genuine hang rather
+      # than a slow machine, so the job timeout above can wait out the queue.
       - name: Test
+        timeout-minutes: 10
         run: bun test test
 
       - name: Build
